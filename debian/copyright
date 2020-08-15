@@ -17,6 +17,7 @@ Files-Excluded:
  src/SeeDll
  src/vpn16
  src/Wfp
+ .gitmodules
 
 Files: *
 Copyright:
