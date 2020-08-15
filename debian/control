@@ -1,86 +1,118 @@
 Source: softether-vpn
 Section: net
 Priority: optional
-Maintainer: Dmitry Verhoturov <paskal.07@gmail.com>
-Build-Depends: debhelper (>= 7.0.50~), libncurses5-dev, linux-libc-dev, libssl-dev, zlib1g-dev, libreadline-dev, build-essential, dh-exec, cmake3 | cmake
-Standards-Version: 3.9.1
+Maintainer: Andrej Shadura <andrewsh@debian.org>
+Build-Depends:
+ debhelper-compat (= 12),
+ cmake,
+ libncurses5-dev,
+ libreadline-dev,
+ libssl-dev,
+ zlib1g-dev,
+Standards-Version: 4.5.0
 Homepage: https://www.softether.org/
-
-Package: softether-common
-Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}
-Section: net
-Description: SoftEther VPN is an open-source cross-platform multi-protocol VPN program, created as an academic project in the University of Tsukuba.
-
-Package: softether-vpnbridge
-Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, softether-vpncmd, softether-common
-Section: net
-Description: VPN Bridge daemon
- An Open-Source Free Cross-platform Multi-protocol VPN Program, as an academic project from University of Tsukuba.
- SoftEther VPN ("SoftEther" means "Software Ethernet") is one of the world's most
- powerful and easy-to-use multi-protocol VPN software.
- It runs on Windows, Linux, Mac, FreeBSD and Solaris.
- SoftEther VPN is open source. You can use SoftEther for any
- personal or commercial use for free charge.
- SoftEther VPN is an optimum alternative to
- OpenVPN and Microsoft's VPN servers. SoftEther VPN
- has a clone-function of OpenVPN Server.
- You can integrate from OpenVPN to SoftEther VPN smoothly.
- SoftEther VPN is faster than OpenVPN.
- SoftEther VPN also supports Microsoft SSTP VPN for Windows Vista / 7 / 8.
-
-Package: softether-vpnclient
-Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, softether-vpncmd, softether-common
-Section: net
-Description: VPN Client daemon
- An Open-Source Free Cross-platform Multi-protocol VPN Program, as an academic project from University of Tsukuba.
- SoftEther VPN ("SoftEther" means "Software Ethernet") is one of the world's most
- powerful and easy-to-use multi-protocol VPN software.
- It runs on Windows, Linux, Mac, FreeBSD and Solaris.
- SoftEther VPN is open source. You can use SoftEther for any
- personal or commercial use for free charge.
- SoftEther VPN is an optimum alternative to
- OpenVPN and Microsoft's VPN servers. SoftEther VPN
- has a clone-function of OpenVPN Server.
- You can integrate from OpenVPN to SoftEther VPN smoothly.
- SoftEther VPN is faster than OpenVPN.
- SoftEther VPN also supports Microsoft SSTP VPN for Windows Vista / 7 / 8.
-
-Package: softether-vpncmd
-Architecture: any
-Depends: ${misc:Depends}, ${shlibs:Depends}, softether-common
-Section: net
-Description: Command line utils
- An Open-Source Free Cross-platform Multi-protocol VPN Program, as an academic project from University of Tsukuba.
- SoftEther VPN ("SoftEther" means "Software Ethernet") is one of the world's most
- powerful and easy-to-use multi-protocol VPN software.
- It runs on Windows, Linux, Mac, FreeBSD and Solaris.
- SoftEther VPN is open source. You can use SoftEther for any
- personal or commercial use for free charge.
- SoftEther VPN is an optimum alternative to
- OpenVPN and Microsoft's VPN servers. SoftEther VPN
- has a clone-function of OpenVPN Server.
- You can integrate from OpenVPN to SoftEther VPN smoothly.
- SoftEther VPN is faster than OpenVPN.
- SoftEther VPN also supports Microsoft SSTP VPN for Windows Vista / 7 / 8.
 
 Package: softether-vpnserver
 Architecture: any
 Depends: ${misc:Depends}, ${shlibs:Depends}, softether-vpncmd, softether-common
 Section: net
-Description: VPN Server daemon
- An Open-Source Free Cross-platform Multi-protocol VPN Program, as an academic project from University of Tsukuba.
- SoftEther VPN ("SoftEther" means "Software Ethernet") is one of the world's most
- powerful and easy-to-use multi-protocol VPN software.
- It runs on Windows, Linux, Mac, FreeBSD and Solaris.
- SoftEther VPN is open source. You can use SoftEther for any
- personal or commercial use for free charge.
- SoftEther VPN is an optimum alternative to
- OpenVPN and Microsoft's VPN servers. SoftEther VPN
- has a clone-function of OpenVPN Server.
- You can integrate from OpenVPN to SoftEther VPN smoothly.
- SoftEther VPN is faster than OpenVPN.
- SoftEther VPN also supports Microsoft SSTP VPN for Windows Vista / 7 / 8.
+Description: multiprotocol VPN program (server daemon)
+ SoftEther is an open-source cross-platform multi-protocol VPN program.
+ .
+ SoftEther supports:
+ .
+  * SSL-VPN, OpenVPN, IPsec, L2TP, MS-SSTP, L2TPv3, EtherIP
+  * VPN over ICMP and VPN over DNS
+  * Ethernet-bridging (L2) and IP-routing (L3) over VPN
+  * Embedded dynamic DNS and NAT traversal
+  * AES 256-bit and RSA 4096-bit encryption
+  * RADIUS and NT domain user authentication
+  * X.509 client certificates
+  * Packet logging
+  * Web GUI
+ .
+ This package ships the VPN server daemon.
 
+Package: softether-vpnclient
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}, softether-vpncmd, softether-common
+Section: net
+Description: multiprotocol VPN program (client)
+ SoftEther is an open-source cross-platform multi-protocol VPN program.
+ .
+ SoftEther supports:
+ .
+  * SSL-VPN, OpenVPN, IPsec, L2TP, MS-SSTP, L2TPv3, EtherIP
+  * VPN over ICMP and VPN over DNS
+  * Ethernet-bridging (L2) and IP-routing (L3) over VPN
+  * Embedded dynamic DNS and NAT traversal
+  * AES 256-bit and RSA 4096-bit encryption
+  * RADIUS and NT domain user authentication
+  * X.509 client certificates
+  * Packet logging
+  * Web GUI
+ .
+ This package ships the VPN client.
+
+Package: softether-vpncmd
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}, softether-common
+Section: net
+Description: multiprotocol VPN program (command-line tools)
+ SoftEther is an open-source cross-platform multi-protocol VPN program.
+ .
+ SoftEther supports:
+ .
+  * SSL-VPN, OpenVPN, IPsec, L2TP, MS-SSTP, L2TPv3, EtherIP
+  * VPN over ICMP and VPN over DNS
+  * Ethernet-bridging (L2) and IP-routing (L3) over VPN
+  * Embedded dynamic DNS and NAT traversal
+  * AES 256-bit and RSA 4096-bit encryption
+  * RADIUS and NT domain user authentication
+  * X.509 client certificates
+  * Packet logging
+  * Web GUI
+ .
+ This package ships the command-line tools used to control SoftEther.
+
+Package: softether-vpnbridge
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}, softether-vpncmd, softether-common
+Section: net
+Description: multiprotocol VPN program (bridge daemon)
+ SoftEther is an open-source cross-platform multi-protocol VPN program.
+ .
+ SoftEther supports:
+ .
+  * SSL-VPN, OpenVPN, IPsec, L2TP, MS-SSTP, L2TPv3, EtherIP
+  * VPN over ICMP and VPN over DNS
+  * Ethernet-bridging (L2) and IP-routing (L3) over VPN
+  * Embedded dynamic DNS and NAT traversal
+  * AES 256-bit and RSA 4096-bit encryption
+  * RADIUS and NT domain user authentication
+  * X.509 client certificates
+  * Packet logging
+  * Web GUI
+ .
+ This package ships the VPN bridge daemon.
+
+Package: softether-common
+Architecture: any
+Depends: ${misc:Depends}, ${shlibs:Depends}
+Section: net
+Description: multiprotocol VPN program (common files)
+ SoftEther is an open-source cross-platform multi-protocol VPN program.
+ .
+ SoftEther supports:
+ .
+  * SSL-VPN, OpenVPN, IPsec, L2TP, MS-SSTP, L2TPv3, EtherIP
+  * VPN over ICMP and VPN over DNS
+  * Ethernet-bridging (L2) and IP-routing (L3) over VPN
+  * Embedded dynamic DNS and NAT traversal
+  * AES 256-bit and RSA 4096-bit encryption
+  * RADIUS and NT domain user authentication
+  * X.509 client certificates
+  * Packet logging
+  * Web GUI
+ .
+ This package ships the common files used by other SoftEther packages.
