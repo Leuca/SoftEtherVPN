@@ -3,6 +3,8 @@ Upstream-Name: SoftEtherVPN
 Upstream-Contact: Daiyuu Nobori <dnobori.gitcommit@coe.ad.jp>
 Source: https://www.softether.org/
 Files-Excluded:
+ developer_tools
+ resources/icons8.png
  src/bin
  src/BuildFiles/Utility
  src/BuildUtil
