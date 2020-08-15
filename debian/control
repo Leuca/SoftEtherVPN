@@ -11,6 +11,8 @@ Build-Depends:
  zlib1g-dev,
 Standards-Version: 4.5.0
 Homepage: https://www.softether.org/
+Vcs-Browser: https://salsa.debian.org/debian/softether-vpn
+Vcs-Git: https://salsa.debian.org/debian/softether-vpn.git
 
 Package: softether-vpnserver
 Architecture: any
