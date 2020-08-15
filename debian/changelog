@@ -1,5 +1,5 @@
-softether-vpn (5.01.9674+git20200806+8181039+dfsg-1) UNRELEASED; urgency=low
+softether-vpn (5.01.9674+git20200806+8181039+dfsg-1) unstable; urgency=low
 
-  * Initial upload.
+  * Initial upload (Closes: #968447).
 
- -- Andrej Shadura <andrewsh@debian.org>  Sat, 15 Aug 2020 19:30:56 +0200
+ -- Andrej Shadura <andrewsh@debian.org>  Sat, 15 Aug 2020 22:54:32 +0200
