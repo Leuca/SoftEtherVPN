@@ -1,4 +1,4 @@
-softether-vpn (5.1.9674-1) UNRELEASED; urgency=low
+softether-vpn (5.1.9674+git20200806+8181039+dfsg-1) UNRELEASED; urgency=low
 
   * Initial upload.
 
