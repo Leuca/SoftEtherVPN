@@ -21,7 +21,7 @@ Depends:
  softether-vpncmd,
  ${misc:Depends},
  ${shlibs:Depends}
-Section: net
+Pre-Depends: ${misc:Pre-Depends}
 Description: multiprotocol VPN program (server daemon)
  SoftEther is an open-source cross-platform multi-protocol VPN program.
  .
@@ -46,7 +46,7 @@ Depends:
  softether-vpncmd,
  ${misc:Depends},
  ${shlibs:Depends}
-Section: net
+Pre-Depends: ${misc:Pre-Depends}
 Description: multiprotocol VPN program (client)
  SoftEther is an open-source cross-platform multi-protocol VPN program.
  .
@@ -70,7 +70,7 @@ Depends:
  softether-common,
  ${misc:Depends},
  ${shlibs:Depends}
-Section: net
+Pre-Depends: ${misc:Pre-Depends}
 Description: multiprotocol VPN program (command-line tools)
  SoftEther is an open-source cross-platform multi-protocol VPN program.
  .
