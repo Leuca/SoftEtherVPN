@@ -5,7 +5,10 @@ Source: https://www.softether.org/
 Files-Excluded:
  developer_tools
  resources/icons8.png
- src/bin
+ src/bin/vpnweb.*
+ src/bin/hamcore/*.exe
+ src/bin/hamcore/DriverPackages/
+ src/bin/hamcore/wwwroot/admin/default/.vscode/
  src/BuildFiles/Utility
  src/BuildUtil
  src/Cedar/winpcap
