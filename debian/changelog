@@ -1,3 +1,10 @@
+softether-vpn (5.01.9674+git20200806+8181039+dfsg2-2) unstable; urgency=medium
+
+  * Install the hamcore link to the vpnclient package as well
+    (actually closes: #973403).
+
+ -- Andrej Shadura <andrewsh@debian.org>  Thu, 03 Dec 2020 10:35:09 +0100
+
 softether-vpn (5.01.9674+git20200806+8181039+dfsg2-1) unstable; urgency=medium
 
   * Update Files-Excluded, revert erroneour removal of upstream files
