@@ -1,2 +1,6 @@
 #/usr/lib/*/*/lib*.so
 hamcore.se2 /usr/share/softether-common/
+developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-nodejs-package/package.json /usr/share/nodejs/vpnrpc
+developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-nodejs-package/tslint.json /usr/share/nodejs/vpnrpc
+developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-nodejs-package/dist /usr/share/nodejs/vpnrpc
+developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-nodejs-package/src /usr/share/nodejs/vpnrpc

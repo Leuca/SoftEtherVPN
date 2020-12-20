@@ -119,6 +119,7 @@ Depends:
  ${misc:Depends},
  ${shlibs:Depends}
 Section: net
+Provides: node-vpnrpc
 Description: multiprotocol VPN program (common files)
  SoftEther is an open-source cross-platform multi-protocol VPN program.
  .
