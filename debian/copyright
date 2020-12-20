@@ -3,7 +3,10 @@ Upstream-Name: SoftEtherVPN
 Upstream-Contact: Daiyuu Nobori <dnobori.gitcommit@coe.ad.jp>
 Source: https://www.softether.org/
 Files-Excluded:
- developer_tools
+ developer_tools/stbchecker
+ developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-csharp
+ developer_tools/vpnserver-jsonrpc-clients/vpnserver-jsonrpc-client-typescript
+ developer_tools/vpnserver-jsonrpc-codegen
  resources/icons8.png
  src/bin/vpnweb.*
  src/bin/hamcore/*.exe
