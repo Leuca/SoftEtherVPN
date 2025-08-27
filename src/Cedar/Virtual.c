@@ -5,7 +5,22 @@
 // Virtual.c
 // User-mode virtual host program
 
-#include "CedarPch.h"
+#include "Virtual.h"
+
+#include "BridgeUnix.h"
+#include "BridgeWin32.h"
+#include "Connection.h"
+#include "Hub.h"
+#include "IPC.h"
+#include "NativeStack.h"
+#include "Server.h"
+
+#include "Mayaqua/DNS.h"
+#include "Mayaqua/FileIO.h"
+#include "Mayaqua/Memory.h"
+#include "Mayaqua/Object.h"
+#include "Mayaqua/Str.h"
+#include "Mayaqua/Tick64.h"
 
 static UCHAR broadcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 static char v_vgs_hostname[256] = {0};
@@ -2241,15 +2256,14 @@ bool NnParseDnsResponsePacket(UCHAR *data, UINT size, IP *ret_ip)
 
 			if (r != NULL)
 			{
-				if (tp == 0x0001 && cl == 0x0001 && r->Size == 4)
+				if (tp == 0x0001 && cl == 0x0001 && r->Size == IPV4_SIZE)
 				{
 					ret = true;
 
 					if (ret_ip != NULL)
 					{
-						Zero(ret_ip, sizeof(IP));
-
-						Copy(ret_ip->addr, r->Buf, 4);
+						ZeroIP4(ret_ip);
+						Copy(IPV4(ret_ip->address), r->Buf, IPV4_SIZE);
 					}
 				}
 
@@ -3694,10 +3708,10 @@ bool ArpaToIP(IP *ip, char *str)
 	{
 		// Convert the token [0, 1, 2, 3] to IP
 		UINT i;
-		Zero(ip, sizeof(IP));
-		for (i = 0; i < 4; i++)
+		ZeroIP4(ip);
+		for (i = 0; i < IPV4_SIZE; ++i)
 		{
-			ip->addr[i] = (UCHAR)ToInt(token->Token[3 - i]);
+			IPV4(ip->address)[i] = (UCHAR)ToInt(token->Token[3 - i]);
 		}
 		ret = true;
 	}
@@ -4200,7 +4214,7 @@ bool NatTransactUdp(VH *v, NAT_ENTRY *n)
 	// Try to send data to the UDP socket
 	while (block = GetNext(n->UdpSendQueue))
 	{
-		UINT send_size;
+		UINT send_size = 0;
 		bool is_nbtdgm = false;
 		LIST *local_ip_list = NULL;
 
@@ -5522,7 +5536,7 @@ void VirtualTcpReceived(VH *v, UINT src_ip, UINT dest_ip, void *data, UINT size,
 	}
 	UINTToIP(&ip1, src_ip);
 	UINTToIP(&ip2, dest_ip);
-	if (ip1.addr[0] == 127 || ip2.addr[0] == 127)
+	if (IsLocalHostIP4(&ip1) || IsLocalHostIP4(&ip2))
 	{
 		// Loopback IP address can not be specified
 		return;
@@ -9199,6 +9213,11 @@ PENDING_LIST_CLEANUP:
 // Correspond to the DHCP REQUEST
 UINT ServeDhcpRequest(VH *v, UCHAR *mac, UINT request_ip)
 {
+	return ServeDhcpRequestEx(v, mac, request_ip, false);
+}
+
+UINT ServeDhcpRequestEx(VH *v, UCHAR *mac, UINT request_ip, bool is_static_ip)
+{
 	UINT ret;
 	// Validate arguments
 	if (v == NULL || mac == NULL)
@@ -9206,7 +9225,7 @@ UINT ServeDhcpRequest(VH *v, UCHAR *mac, UINT request_ip)
 		return 0;
 	}
 
-	ret = ServeDhcpDiscover(v, mac, request_ip);
+	ret = ServeDhcpDiscoverEx(v, mac, request_ip, is_static_ip);
 	if (ret != request_ip)
 	{
 		if (request_ip != 0)
@@ -9303,6 +9322,62 @@ UINT ServeDhcpDiscover(VH *v, UCHAR *mac, UINT request_ip)
 		else
 		{
 			ret = GetFreeDhcpIpAddress(v);
+		}
+	}
+
+	return ret;
+}
+
+UINT ServeDhcpDiscoverEx(VH *v, UCHAR *mac, UINT request_ip, bool is_static_ip)
+{
+	if (is_static_ip == false)
+	{
+		return ServeDhcpDiscover(v, mac, request_ip );
+	}
+
+	if (v == NULL || mac == NULL || request_ip == 0)
+	{
+		return 0;
+	}
+
+	UINT ret = 0;
+	DHCP_LEASE *d = SearchDhcpLeaseByIp(v, request_ip);
+
+	if (d != NULL)
+	{
+		// If an entry for the same IP address already exists,
+		// check whether it is a request from the same MAC address
+		if (Cmp(mac, d->MacAddress, 6) == 0)
+		{
+			// Examine whether the specified IP address is within the range of static assignment
+			if (Endian32(v->DhcpIpStart) > Endian32(request_ip) ||
+				Endian32(request_ip) > Endian32(v->DhcpIpEnd))
+			{
+				// Accept if within the range of static assignment
+				ret = request_ip;
+			}
+		}
+		else {
+			// Duplicated IPV4 address found. The specified IP address is not available for use
+			char ipstr[MAX_HOST_NAME_LEN + 1] = { 0 };
+			char macstr[128] = { 0 };
+			IPToStr32(ipstr, sizeof(ipstr), request_ip);
+			MacToStr(macstr, sizeof(macstr), d->MacAddress);
+			Debug("Virtual DHC Server: Duplicated IP address detected. Static IP: %s, with the MAC: %s\n", ipstr, macstr);
+		}
+	}
+	else
+	{
+		// Examine whether the specified IP address is within the range of static assignment
+		if (Endian32(v->DhcpIpStart) > Endian32(request_ip) ||
+			Endian32(request_ip) > Endian32(v->DhcpIpEnd))
+		{
+			// Accept if within the range of static assignment
+			ret = request_ip;
+		}
+		else
+		{
+			// The specified IP address is not available for use
 		}
 	}
 
@@ -9469,21 +9544,35 @@ void VirtualDhcpServer(VH *v, PKT *p)
 	if (dhcp->OpCode == 1 && (opt->Opcode == DHCP_DISCOVER || opt->Opcode == DHCP_REQUEST || opt->Opcode == DHCP_INFORM))
 	{
 		// Operate as the server
-		UINT ip = 0;
+		UINT ip = 0, ip_static = dhcp->ServerIP;
+		dhcp->ServerIP = 0;
 
 		if (opt->RequestedIp == 0)
 		{
-			opt->RequestedIp = p->L3.IPv4Header->SrcIP;
+			opt->RequestedIp = (ip_static ? ip_static : p->L3.IPv4Header->SrcIP);
 		}
 		if (opt->Opcode == DHCP_DISCOVER)
 		{
 			// Return an IP address that can be used
-			ip = ServeDhcpDiscover(v, p->MacAddressSrc, opt->RequestedIp);
+			ip = ServeDhcpDiscoverEx(v, p->MacAddressSrc, opt->RequestedIp, ip_static);
 		}
 		else if (opt->Opcode == DHCP_REQUEST)
 		{
 			// Determine the IP address
-			ip = ServeDhcpRequest(v, p->MacAddressSrc, opt->RequestedIp);
+			if (ip_static && opt->RequestedIp != ip_static)
+			{
+				// Don't allow opt->RequestedIp other than the IP written in user's note
+				ip = 0;
+			}
+			else
+			{
+				ip = ServeDhcpRequestEx(v, p->MacAddressSrc, opt->RequestedIp, ip_static);
+			}
+			// If the IP address in user's note is changed, then reply to DHCP_REQUEST with DHCP_NAK
+			if (p->L3.IPv4Header->SrcIP && ip != p->L3.IPv4Header->SrcIP)
+			{
+				ip = 0;
+			}
 		}
 
 		if (ip != 0 || opt->Opcode == DHCP_INFORM)
@@ -9495,6 +9584,14 @@ void VirtualDhcpServer(VH *v, PKT *p)
 				DHCP_LEASE *d;
 				char client_mac[MAX_SIZE];
 				char client_ip[MAX_SIZE];
+
+				// If there is any entry with the same MAC address, then remove it
+				d = SearchDhcpLeaseByMac(v, p->MacAddressSrc);
+				if (d != NULL)
+				{
+					FreeDhcpLease(d);
+					Delete(v->DhcpLeaseList, d);
+				}
 
 				// Remove old records with the same IP address
 				d = SearchDhcpLeaseByIp(v, ip);
@@ -9654,36 +9751,40 @@ void VirtualDhcpServer(VH *v, PKT *p)
 		}
 		else
 		{
-			// There is no IP address that can be provided
-			DHCP_OPTION_LIST ret;
-			LIST *o;
-			Zero(&ret, sizeof(ret));
-
-			ret.Opcode = DHCP_NACK;
-			ret.ServerAddress = v->HostIP;
-			StrCpy(ret.DomainName, sizeof(ret.DomainName), v->DhcpDomain);
-			ret.SubnetMask = v->DhcpMask;
-
-			// Build the DHCP option
-			o = BuildDhcpOption(&ret);
-			if (o != NULL)
+			// Reply of DHCP_REQUEST must be either DHCP_ACK or DHCP_NAK
+			if (opt->Opcode == DHCP_REQUEST)
 			{
-				BUF *b = BuildDhcpOptionsBuf(o);
-				if (b != NULL)
-				{
-					UINT dest_ip = p->L3.IPv4Header->SrcIP;
-					if (dest_ip == 0)
-					{
-						dest_ip = 0xffffffff;
-					}
-					// Transmission
-					VirtualDhcpSend(v, tran_id, dest_ip, Endian16(p->L4.UDPHeader->SrcPort),
-					                ip, dhcp->ClientMacAddress, b, dhcp->HardwareType, dhcp->HardwareAddressSize);
+				// There is no IP address that can be provided
+				DHCP_OPTION_LIST ret;
+				LIST *o;
+				Zero(&ret, sizeof(ret));
 
-					// Release the memory
-					FreeBuf(b);
+				ret.Opcode = DHCP_NACK;
+				ret.ServerAddress = v->HostIP;
+				StrCpy(ret.DomainName, sizeof(ret.DomainName), v->DhcpDomain);
+				ret.SubnetMask = v->DhcpMask;
+
+				// Build the DHCP option
+				o = BuildDhcpOption(&ret);
+				if (o != NULL)
+				{
+					BUF *b = BuildDhcpOptionsBuf(o);
+					if (b != NULL)
+					{
+						UINT dest_ip = p->L3.IPv4Header->SrcIP;
+						if (dest_ip == 0)
+						{
+							dest_ip = 0xffffffff;
+						}
+						// Transmission
+						VirtualDhcpSend(v, tran_id, dest_ip, Endian16(p->L4.UDPHeader->SrcPort),
+							ip, dhcp->ClientMacAddress, b, dhcp->HardwareType, dhcp->HardwareAddressSize);
+
+						// Release the memory
+						FreeBuf(b);
+					}
+					FreeDhcpOptions(o);
 				}
-				FreeDhcpOptions(o);
 			}
 		}
 	}
@@ -10268,10 +10369,7 @@ VH *NewVirtualHostEx(CEDAR *cedar, CLIENT_OPTION *option, CLIENT_AUTH *auth, VH_
 
 	if (v->IcmpRawSocketOk == false)
 	{
-		if (IsIcmpApiSupported())
-		{
-			v->IcmpApiOk = true;
-		}
+		v->IcmpApiOk = true;
 	}
 
 	// Set the options

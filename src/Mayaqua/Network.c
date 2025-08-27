@@ -5,100 +5,83 @@
 // Network.c
 // Network communication module
 
-#include <GlobalConst.h>
+#include "Network.h"
 
-#define	ENCRYPT_C
-#define	NETWORK_C
+#include "Cfg.h"
+#include "DNS.h"
+#include "FileIO.h"
+#include "HTTP.h"
+#include "Internat.h"
+#include "Memory.h"
+#include "Microsoft.h"
+#include "Object.h"
+#include "Pack.h"
+#include "Str.h"
+#include "TcpIp.h"
+#include "Tick64.h"
+#include "Unix.h"
 
-#define	__WINCRYPT_H__
-
-#ifdef	WIN32
-// Include windows.h for Socket API
-#define	_WIN32_WINNT		0x0502
-#define	WINVER				0x0502
-#include <Ws2tcpip.h>
-#include <Wspiapi.h>
-#include <winsock2.h>
-#include <windows.h>
-#include <Iphlpapi.h>
-#include <ws2ipdef.h>
-#include <netioapi.h>
-#include <Icmpapi.h>
-#endif	// WIN32
-
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
-#include <stdarg.h>
-#include <time.h>
-#include <openssl/ssl.h>
-#include <openssl/err.h>
-#include <openssl/rand.h>
-#include <openssl/engine.h>
-#include <openssl/bio.h>
-#include <openssl/x509.h>
-#include <openssl/pkcs7.h>
-#include <openssl/pkcs12.h>
-#include <openssl/rc4.h>
-#include <openssl/md5.h>
-#include <openssl/sha.h>
-#include <Mayaqua/Mayaqua.h>
-#ifdef	UNIX_MACOS
-#include <sys/event.h>
-#endif	// UNIX_MACOS
 
-#ifdef	OS_WIN32
-NETWORK_WIN32_FUNCTIONS *w32net;
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+
+#ifdef OS_UNIX
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#endif
+
+#ifdef UNIX_MACOS
+#include <sys/event.h>
+#endif
+
+#ifdef UNIX
+#ifdef UNIX_SOLARIS
+#define USE_STATVFS
+#include <sys/statvfs.h>
+#else
+#define MAYAQUA_SUPPORTS_GETIFADDRS
+#include <ifaddrs.h>
+#endif
+#endif
+
+#ifdef OS_WIN32
+#include <iphlpapi.h>
+#include <WS2tcpip.h>
+#include <wincrypt.h>
+#include <IcmpAPI.h>
+
 struct ROUTE_CHANGE_DATA
 {
-	OVERLAPPED Overlapped;
 	HANDLE Handle;
 	UINT NumCalled;
+	bool Changed;
 };
-#endif	// OS_WIN32
+#endif
 
 // Whether the blocking occurs in SSL
 #if	defined(UNIX_BSD) || defined(UNIX_MACOS)
 #define	FIX_SSL_BLOCKING
 #endif
 
-// IPV6_V6ONLY constant
-#ifdef	UNIX_LINUX
-#ifndef	IPV6_V6ONLY
-#define	IPV6_V6ONLY	26
-#endif	// IPV6_V6ONLY
-#endif	// UNIX_LINUX
-
-#ifdef	UNIX_SOLARIS
-#ifndef	IPV6_V6ONLY
-#define	IPV6_V6ONLY	0x27
-#endif	// IPV6_V6ONLY
-#endif	// UNIX_SOLARIS
-
 // HTTP constant
 static char http_detect_server_startwith[] = "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\r\n<HTML><HEAD>\r\n<TITLE>403 Forbidden</TITLE>\r\n</HEAD><BODY>\r\n<H1>Forbidden</H1>\r\nYou don't have permission to access ";
 static char http_detect_server_tag_future[] = "9C37197CA7C2428388C2E6E59B829B30";
 
-// DNS cache list
-static LIST *DnsCache;
-
 // Lock related
 static LOCK *machine_name_lock = NULL;
 static LOCK *disconnect_function_lock = NULL;
-static LOCK *aho = NULL;
-static LOCK *socket_library_lock = NULL;
 extern LOCK *openssl_lock;
-static LOCK *ssl_accept_lock = NULL;
-static LOCK *ssl_connect_lock = NULL;
 static COUNTER *num_tcp_connections = NULL;
-static LOCK *dns_lock = NULL;
 static LOCK *unix_dns_server_addr_lock = NULL;
 static IP unix_dns_server;
-static LIST *HostCacheList = NULL;
 static LIST *WaitThreadList = NULL;
-static bool disable_cache = false;
-static bool NetworkReleaseMode = false;			// Network release mode
 static UCHAR machine_ip_process_hash[SHA1_SIZE];
 static LOCK *machine_ip_process_hash_lock = NULL;
 static LOCK *current_global_ip_lock = NULL;
@@ -114,8 +97,6 @@ static LOCK *host_ip_address_list_cache_lock = NULL;
 static UINT64 host_ip_address_list_cache_last = 0;
 static LIST *host_ip_address_cache = NULL;
 static bool disable_gethostname_by_accept = false;
-static COUNTER *getip_thread_counter = NULL;
-static UINT max_getip_thread = 0;
 
 
 static LIST *ip_clients = NULL;
@@ -379,12 +360,6 @@ int GetCurrentTimezone()
 	return ret;
 }
 
-// Flag of whether to use the DNS proxy
-bool IsUseDnsProxy()
-{
-	return false;
-}
-
 // Flag of whether to use an alternate host name
 bool IsUseAlternativeHostname()
 {
@@ -565,6 +540,13 @@ LIST *Win32GetNicList()
 
 		if (a->Type == 6 && a->AddressSize == 6)
 		{
+			// If the connection state of the interface is unknown, then exclude it.
+			// Unknown means that the device is not plugged into the local host.
+			if (a->MediaConnectState == MediaConnectStateUnknown)
+			{
+				continue;
+			}
+
 			NIC_ENTRY *e = ZeroMalloc(sizeof(NIC_ENTRY));
 
 			StrCpy(e->IfName, sizeof(e->IfName), a->Title);
@@ -679,7 +661,7 @@ bool GetIPViaDnsProxyForJapanFlets(IP *ip_ret, char *hostname, bool ipv6, UINT t
 	else
 	{
 		// FLET'S NEXT
-		if (GetIP4Ex6Ex2(&dns_proxy_ip, dns_proxy_hostname, FLETS_NGN_DNS_QUERY_TIMEOUT, true, cancel, true) == false)
+		if (GetIP6Ex(&dns_proxy_ip, dns_proxy_hostname, FLETS_NGN_DNS_QUERY_TIMEOUT, cancel) == false)
 		{
 			return false;
 		}
@@ -775,7 +757,7 @@ bool GetIPViaDnsProxyForJapanFlets(IP *ip_ret, char *hostname, bool ipv6, UINT t
 
 	if (ret)
 	{
-		NewDnsCache(hostname, ip_ret);
+		DnsCacheUpdate(hostname, ipv6 ? ip_ret : NULL, ipv6 ? NULL : ip_ret);
 	}
 
 	return ret;
@@ -1216,7 +1198,9 @@ void RUDPProcess_NatT_Recv(RUDP_STACK *r, UDPPACKET *udp)
 		bool is_ok = PackGetBool(p, "ok");
 		UINT64 tran_id = PackGetInt64(p, "tran_id");
 
-		ExtractAndApplyDynList(p);
+		// This ExtractAndApplyDynList() calling was removed because it is not actually used and could be abused by
+		// illegal UDP packets that spoof the source IP address. 2023-6-14 Daiyuu Nobori
+		// ExtractAndApplyDynList(p);
 
 		if (r->ServerMode)
 		{
@@ -2413,8 +2397,6 @@ void RUDPBulkSend(RUDP_STACK *r, RUDP_SESSION *se, void *data, UINT data_size)
 
 		padding_size = Rand32() % 31 + 1;
 
-		size = sizeof(UINT64) + data_size + padding_size;
-
 		// Packet: IV + Encrypted(SEQ_NO + Data + padding) + MAC
 		buf_size = RUDP_BULK_IV_SIZE_V2 + sizeof(UINT64) + data_size + padding_size + RUDP_BULK_MAC_SIZE_V2;
 		buf = Malloc(buf_size);
@@ -2442,7 +2424,7 @@ void RUDPBulkSend(RUDP_STACK *r, RUDP_SESSION *se, void *data, UINT data_size)
 		// Encryption
 		c = NewCipher("ChaCha20-Poly1305");
 		SetCipherKey(c, se->BulkSendKey->Data, true);
-		CipherProcessAead(c, iv, tmp + size, RUDP_BULK_MAC_SIZE_V2, tmp, tmp, size - RUDP_BULK_MAC_SIZE_V2, NULL, 0);
+		CipherProcessAead(c, iv, tmp + size, RUDP_BULK_MAC_SIZE_V2, tmp, tmp, size, NULL, 0);
 		FreeCipher(c);
 
 		// Next IV
@@ -2660,7 +2642,7 @@ bool RUDPCheckSignOfRecvPacket(RUDP_STACK *r, RUDP_SESSION *se, void *recv_data,
 
 		c = NewCipher("ChaCha20-Poly1305");
 		SetCipherKey(c, se->BulkRecvKey->Data, false);
-		size = CipherProcessAead(c, iv, p + size, RUDP_BULK_MAC_SIZE_V2, r->TmpBuf, p, size - RUDP_BULK_MAC_SIZE_V2, NULL, 0);
+		size = CipherProcessAead(c, iv, p + size - RUDP_BULK_MAC_SIZE_V2, RUDP_BULK_MAC_SIZE_V2, r->TmpBuf, p, size - RUDP_BULK_MAC_SIZE_V2, NULL, 0);
 		FreeCipher(c);
 
 		if (size == 0)
@@ -2744,7 +2726,7 @@ bool RUDPProcessBulkRecvPacket(RUDP_STACK *r, RUDP_SESSION *se, void *recv_data,
 
 		c = NewCipher("ChaCha20-Poly1305");
 		SetCipherKey(c, se->BulkRecvKey->Data, false);
-		ret = CipherProcessAead(c, iv, p + size, RUDP_BULK_MAC_SIZE_V2, p, p, size - RUDP_BULK_MAC_SIZE_V2, NULL, 0);
+		ret = CipherProcessAead(c, iv, p + size - RUDP_BULK_MAC_SIZE_V2, RUDP_BULK_MAC_SIZE_V2, p, p, size - RUDP_BULK_MAC_SIZE_V2, NULL, 0);
 		FreeCipher(c);
 
 		if (ret == 0)
@@ -3858,7 +3840,6 @@ void RUDPMainThread(THREAD *thread, void *param)
 					{
 						if (p->Size >= (ip_header_size + sizeof(ICMP_HEADER) + sizeof(ICMP_ECHO) + SHA1_SIZE))
 						{
-							IPV4_HEADER *ip_header = (IPV4_HEADER *)(((UCHAR *)p->Data) + 0);
 							ICMP_HEADER *icmp_header = (ICMP_HEADER *)(((UCHAR *)p->Data) + ip_header_size);
 							ICMP_ECHO *echo_header = (ICMP_ECHO *)(((UCHAR *)p->Data) + ip_header_size + sizeof(ICMP_HEADER));
 
@@ -4181,7 +4162,7 @@ void RUDPGetRegisterHostNameByIP(char *dst, UINT size, IP *ip)
 	{
 		UCHAR hash[SHA1_SIZE];
 
-		Sha1(hash, ip->addr, 4);
+		Sha1(hash, IPV4(ip->address), IPV4_SIZE);
 		BinToStr(tmp, sizeof(tmp), hash, 2);
 	}
 	else
@@ -5238,13 +5219,23 @@ RUDP_STACK *NewRUDP(bool server_mode, char *svc_name, RUDP_STACK_INTERRUPTS_PROC
 		}
 		else
 		{
-			if (rand_port_id == 0)
+			IP ip;
+			if (IsZeroIP(listen_ip) && IsIP6(listen_ip))
 			{
-				sock = NewUDPEx2(port, false, listen_ip);
+				ZeroIP4(&ip);
 			}
 			else
 			{
-				sock = NewUDPEx2RandMachineAndExePath(false, listen_ip, 0, rand_port_id);
+				CopyIP(&ip, listen_ip);
+			}
+
+			if (rand_port_id == 0)
+			{
+				sock = NewUDPEx2(port, false, &ip);
+			}
+			else
+			{
+				sock = NewUDPEx2RandMachineAndExePath(false, &ip, 0, rand_port_id);
 			}
 		}
 
@@ -5696,7 +5687,7 @@ int SslCertVerifyCallback(int preverify_ok, X509_STORE_CTX *ctx)
 			StrCpy(clientcert->PreverifyErrMessage, PREVERIFY_ERR_MESSAGE_SIZE, (char *)msg);
 			Debug("SslCertVerifyCallback preverify error: '%s'\n", msg);
 		}
-		else
+		else if (X509_STORE_CTX_get_error_depth(ctx) == 0)
 		{
 			cert = X509_STORE_CTX_get0_cert(ctx);
 			if (cert != NULL)
@@ -5729,39 +5720,73 @@ SSL_PIPE *NewSslPipe(bool server_mode, X *x, K *k, DH_CTX *dh)
 // Create a new SSL pipe with extended options
 SSL_PIPE *NewSslPipeEx(bool server_mode, X *x, K *k, DH_CTX *dh, bool verify_peer, struct SslClientCertInfo *clientcert)
 {
+	return NewSslPipeEx2(server_mode, x, k, NULL, dh, verify_peer, clientcert);
+}
+
+SSL_PIPE* NewSslPipeEx2(bool server_mode, X* x, K* k, LIST* chain, DH_CTX* dh, bool verify_peer, struct SslClientCertInfo* clientcert)
+{
+	return NewSslPipeEx3(server_mode, x, k, chain, dh, verify_peer, clientcert, 2, false); // 2 TLS 1.3 tickets is an OpenSSL default hardcoded in the library
+}
+
+SSL_PIPE *NewSslPipeEx3(bool server_mode, X *x, K *k, LIST *chain, DH_CTX *dh, bool verify_peer, struct SslClientCertInfo *clientcert, int tls13ticketscnt, bool disableTls13)
+{
 	SSL_PIPE *s;
 	SSL *ssl;
 	SSL_CTX *ssl_ctx = NewSSLCtx(server_mode);
+	if (ssl_ctx == NULL)
+	{
+		return NULL;
+	}
 
 	Lock(openssl_lock);
 	{
 		if (server_mode)
 		{
-			SSL_CTX_set_ssl_version(ssl_ctx, SSLv23_server_method());
-
-#ifdef	SSL_OP_NO_SSLv3
-			SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv3);
-#endif	// SSL_OP_NO_SSLv3
-
-#ifdef SSL_OP_NO_TLSv1_3
-			SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_3); // For some reason pppd under linux doesn't like it
-#endif
-
-			AddChainSslCertOnDirectory(ssl_ctx);
+			if (chain == NULL)
+			{
+				AddChainSslCertOnDirectory(ssl_ctx);
+			}
+			else
+			{
+				UINT i;
+				X *x;
+				LockList(chain);
+				{
+					for (i = 0;i < LIST_NUM(chain);i++)
+					{
+						x = LIST_DATA(chain, i);
+						AddChainSslCert(ssl_ctx, x);
+					}
+				}
+				UnlockList(chain);
+			}
 
 			if (dh != NULL)
 			{
 				SSL_CTX_set_tmp_dh(ssl_ctx, dh->dh);
 			}
-		}
-		else
-		{
-			SSL_CTX_set_ssl_version(ssl_ctx, SSLv23_client_method());
+
+#if 0
+			// Cannot get config
+#ifdef SSL_SECOP_VERSION
+			if (sock->SslAcceptSettings.Override_Security_Level)
+			{
+				SSL_CTX_set_security_level(ssl_ctx, sock->SslAcceptSettings.Override_Security_Level_Value);
+			}
+#endif
+#endif
 		}
 
 		if (verify_peer)
 		{
 			SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, SslCertVerifyCallback);
+
+			if (server_mode)
+			{
+				// Allow incomplete client trust chain
+				X509_VERIFY_PARAM *vpm = SSL_CTX_get0_param(ssl_ctx);
+				X509_VERIFY_PARAM_set_flags(vpm, X509_V_FLAG_PARTIAL_CHAIN);
+			}
 		}
 
 		if (dh != NULL)
@@ -5774,7 +5799,21 @@ SSL_PIPE *NewSslPipeEx(bool server_mode, X *x, K *k, DH_CTX *dh, bool verify_pee
 			SSL_CTX_set_options(ssl_ctx, SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
 		}
 
+#ifdef SSL_OP_NO_TLSv1_3
+		if (disableTls13)
+		{
+			SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_3);
+		}
+#endif
+#ifdef HAVE_SSL_CTX_SET_NUM_TICKETS
+		SSL_CTX_set_num_tickets(ssl_ctx, tls13ticketscnt);
+#endif
+
 		ssl = SSL_new(ssl_ctx);
+		if (ssl == NULL)
+		{
+			return NULL;
+		}
 
 		SSL_set_ex_data(ssl, GetSslClientCertIndex(), clientcert);
 	}
@@ -5822,6 +5861,8 @@ SSL_PIPE *NewSslPipeEx(bool server_mode, X *x, K *k, DH_CTX *dh, bool verify_pee
 bool SyncSslPipe(SSL_PIPE *s)
 {
 	UINT i;
+	SSL_SESSION* sess;
+
 	// Validate arguments
 	if (s == NULL || s->IsDisconnected)
 	{
@@ -5851,6 +5892,8 @@ bool SyncSslPipe(SSL_PIPE *s)
 			return false;
 		}
 	}
+
+	s->SslVersion = SSL_version(s->ssl);
 
 	return true;
 }
@@ -6033,7 +6076,7 @@ void IcmpApiFreeResult(ICMP_RESULT *ret)
 // Send an ICMP Echo using ICMP API
 ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UINT timeout)
 {
-#ifdef	OS_WIN32
+#ifdef OS_WIN32
 	// Validate arguments
 	if (dest_ip == NULL || IsIP4(dest_ip) == false || (size != 0 && data == NULL))
 	{
@@ -6044,7 +6087,7 @@ ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UIN
 		ttl = 127;
 	}
 
-	if (IsIcmpApiSupported())
+	if (true)
 	{
 		HANDLE h;
 		DWORD dw;
@@ -6054,7 +6097,7 @@ ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UIN
 		ICMP_RESULT *ret = NULL;
 		IP_OPTION_INFORMATION opt;
 
-		h = w32net->IcmpCreateFile();
+		h = IcmpCreateFile();
 
 		if (h == INVALID_HANDLE_VALUE)
 		{
@@ -6069,7 +6112,7 @@ ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UIN
 		reply_size = sizeof(*reply) + size + 64;
 		reply = ZeroMalloc(reply_size);
 
-		dw = w32net->IcmpSendEcho(h, dest_addr, data, size, &opt, reply, reply_size, timeout);
+		dw = IcmpSendEcho(h, dest_addr, data, size, &opt, reply, reply_size, timeout);
 
 		ret = ZeroMalloc(sizeof(ICMP_RESULT));
 
@@ -6132,7 +6175,7 @@ ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UIN
 
 		Free(reply);
 
-		w32net->IcmpCloseHandle(h);
+		IcmpCloseHandle(h);
 
 		return ret;
 	}
@@ -6146,26 +6189,11 @@ ICMP_RESULT *IcmpApiEchoSend(IP *dest_ip, UCHAR ttl, UCHAR *data, UINT size, UIN
 #endif	// OS_WIN32
 }
 
-// Detect whether the ICMP API is supported
-bool IsIcmpApiSupported()
-{
-#ifdef	OS_WIN32
-	if (w32net->IcmpCloseHandle != NULL &&
-	        w32net->IcmpCreateFile != NULL &&
-	        w32net->IcmpSendEcho != NULL)
-	{
-		return true;
-	}
-#endif	// OS_WIN32
-
-	return false;
-}
-
 // Initialize the routing table change detector
 ROUTE_CHANGE *NewRouteChange()
 {
 #ifdef	OS_WIN32
-	return Win32NewRouteChange();
+	return Win32NewRouteChange2(true, true, NULL);
 #else	// OS_WIN32
 	return NULL;
 #endif	// OS_WIN32
@@ -6175,7 +6203,7 @@ ROUTE_CHANGE *NewRouteChange()
 void FreeRouteChange(ROUTE_CHANGE *r)
 {
 #ifdef	OS_WIN32
-	Win32FreeRouteChange(r);
+	Win32FreeRouteChange2(r);
 #endif	// OS_WIN32
 }
 
@@ -6183,38 +6211,54 @@ void FreeRouteChange(ROUTE_CHANGE *r)
 bool IsRouteChanged(ROUTE_CHANGE *r)
 {
 #ifdef	OS_WIN32
-	return Win32IsRouteChanged(r);
+	return Win32IsRouteChanged2(r);
 #else	// OS_WIN32
 	return false;
 #endif	// OS_WIN32
 }
 
-// Routing table change detector function (Win32)
 #ifdef	OS_WIN32
-ROUTE_CHANGE *Win32NewRouteChange()
+void WINAPI Win32RouteChangeCallback(void *context, MIB_IPFORWARD_ROW2 *row, MIB_NOTIFICATION_TYPE nt)
+{
+	ROUTE_CHANGE_DATA *data = context;
+	data->Changed = true;
+}
+
+// Routing table change detector function (For Vista and later)
+ROUTE_CHANGE *Win32NewRouteChange2(bool ipv4, bool ipv6, void *callback)
 {
 	ROUTE_CHANGE *r;
-	bool ret;
-
-	if (MsIsNt() == false)
-	{
-		return NULL;
-	}
-
-	if (w32net->CancelIPChangeNotify == NULL ||
-	        w32net->NotifyRouteChange == NULL)
-	{
-		return NULL;
-	}
+	BOOL ret;
+	ADDRESS_FAMILY family;
 
 	r = ZeroMalloc(sizeof(ROUTE_CHANGE));
 
 	r->Data = ZeroMalloc(sizeof(ROUTE_CHANGE_DATA));
 
-	r->Data->Overlapped.hEvent = CreateEventA(NULL, false, true, NULL);
+	if (ipv4 && ipv6)
+	{
+		family = AF_UNSPEC;
+	}
+	else if (ipv6)
+	{
+		family = AF_INET6;
+	}
+	else
+	{
+		family = AF_INET;
+	}
 
-	ret = w32net->NotifyRouteChange(&r->Data->Handle, &r->Data->Overlapped);
-	if (!(ret == NO_ERROR || ret == WSA_IO_PENDING || WSAGetLastError() == WSA_IO_PENDING))
+	if (callback != NULL)
+	{
+		ret = NotifyRouteChange2(family, (PIPFORWARD_CHANGE_CALLBACK)callback, r->Data, FALSE, &r->Data->Handle);
+	}
+	else
+	{
+		// Use default callback if not provided
+		ret = NotifyRouteChange2(family, (PIPFORWARD_CHANGE_CALLBACK)Win32RouteChangeCallback, r->Data, FALSE, &r->Data->Handle);
+	}
+
+	if (ret != NO_ERROR)
 	{
 		Free(r->Data);
 		Free(r);
@@ -6225,7 +6269,7 @@ ROUTE_CHANGE *Win32NewRouteChange()
 	return r;
 }
 
-void Win32FreeRouteChange(ROUTE_CHANGE *r)
+void Win32FreeRouteChange2(ROUTE_CHANGE *r)
 {
 	// Validate arguments
 	if (r == NULL)
@@ -6233,14 +6277,13 @@ void Win32FreeRouteChange(ROUTE_CHANGE *r)
 		return;
 	}
 
-	w32net->CancelIPChangeNotify(&r->Data->Overlapped);
-	CloseHandle(r->Data->Overlapped.hEvent);
+	CancelMibChangeNotify2(r->Data->Handle);
 
 	Free(r->Data);
 	Free(r);
 }
 
-bool Win32IsRouteChanged(ROUTE_CHANGE *r)
+bool Win32IsRouteChanged2(ROUTE_CHANGE *r)
 {
 	// Validate arguments
 	if (r == NULL)
@@ -6253,9 +6296,9 @@ bool Win32IsRouteChanged(ROUTE_CHANGE *r)
 		return true;
 	}
 
-	if (WaitForSingleObject(r->Data->Overlapped.hEvent, 0) == WAIT_OBJECT_0)
+	if (r->Data->Changed)
 	{
-		w32net->NotifyRouteChange(&r->Data->Handle, &r->Data->Overlapped);
+		r->Data->Changed = false;
 		return true;
 	}
 
@@ -6285,7 +6328,7 @@ SOCKET Win32Accept(SOCK *sock, SOCKET s, struct sockaddr *addr, int *addrlen, bo
 	UINT num_error = 0;
 	UINT zero = 0;
 	UINT tmp = 0;
-	UINT ret_size = 0;
+	DWORD ret_size = 0;
 	// Validate arguments
 	if (sock == NULL || s == INVALID_SOCKET)
 	{
@@ -6498,20 +6541,21 @@ bool IsSubnetMask6(IP *a)
 // Generate a local address from the MAC address
 void GenerateEui64LocalAddress(IP *a, UCHAR *mac)
 {
-	UCHAR tmp[8];
 	// Validate arguments
 	if (a == NULL || mac == NULL)
 	{
 		return;
 	}
 
+	Zero(a, sizeof(IP));
+
+	UCHAR tmp[8];
 	GenerateEui64Address6(tmp, mac);
 
-	ZeroIP6(a);
-	a->ipv6_addr[0] = 0xfe;
-	a->ipv6_addr[1] = 0x80;
+	a->address[0] = 0xfe;
+	a->address[1] = 0x80;
 
-	Copy(&a->ipv6_addr[8], tmp, 8);
+	Copy(&a->address[8], tmp, sizeof(tmp));
 }
 
 // Generate the EUI-64 address from the MAC address
@@ -6532,6 +6576,17 @@ void GenerateEui64Address6(UCHAR *dst, UCHAR *mac)
 }
 
 // Examine whether two IP addresses are in the same network
+bool IsInSameNetwork(IP *a1, IP *a2, IP *subnet)
+{
+	if (IsIP4(a1))
+	{
+		return IsInSameNetwork4(a1, a2, subnet);
+	}
+	else
+	{
+		return IsInSameNetwork6(a1, a2, subnet);
+	}
+}
 bool IsInSameNetwork6ByStr(char *ip1, char *ip2, char *subnet)
 {
 	IP p1, p2, s;
@@ -6642,7 +6697,7 @@ UINT GetIPAddrType6(IP *ip)
 		return 0;
 	}
 
-	if (ip->ipv6_addr[0] == 0xff)
+	if (ip->address[0] == 0xff)
 	{
 		IP all_node, all_router;
 
@@ -6652,20 +6707,20 @@ UINT GetIPAddrType6(IP *ip)
 
 		ret |= IPV6_ADDR_MULTICAST;
 
-		if (Cmp(ip->ipv6_addr, all_node.ipv6_addr, 16) == 0)
+		if (CmpIpAddr(ip, &all_node) == 0)
 		{
 			ret |= IPV6_ADDR_ALL_NODE_MULTICAST;
 		}
-		else if (Cmp(ip->ipv6_addr, all_router.ipv6_addr, 16) == 0)
+		else if (CmpIpAddr(ip, &all_router) == 0)
 		{
 			ret |= IPV6_ADDR_ALL_ROUTER_MULTICAST;
 		}
 		else
 		{
-			if (ip->ipv6_addr[1] == 0x02 && ip->ipv6_addr[2] == 0 && ip->ipv6_addr[3] == 0 &&
-			        ip->ipv6_addr[4] == 0 && ip->ipv6_addr[5] == 0 && ip->ipv6_addr[6] == 0 &&
-			        ip->ipv6_addr[7] == 0 && ip->ipv6_addr[8] == 0 && ip->ipv6_addr[9] == 0 &&
-			        ip->ipv6_addr[10] == 0 && ip->ipv6_addr[11] == 0x01 && ip->ipv6_addr[12] == 0xff)
+			if (ip->address[1] == 0x02 && ip->address[2] == 0 && ip->address[3] == 0 &&
+			        ip->address[4] == 0 && ip->address[5] == 0 && ip->address[6] == 0 &&
+			        ip->address[7] == 0 && ip->address[8] == 0 && ip->address[9] == 0 &&
+			        ip->address[10] == 0 && ip->address[11] == 0x01 && ip->address[12] == 0xff)
 			{
 				ret |= IPV6_ADDR_SOLICIATION_MULTICAST;
 			}
@@ -6675,7 +6730,7 @@ UINT GetIPAddrType6(IP *ip)
 	{
 		ret |= IPV6_ADDR_UNICAST;
 
-		if (ip->ipv6_addr[0] == 0xfe && (ip->ipv6_addr[1] & 0xc0) == 0x80)
+		if (ip->address[0] == 0xfe && (ip->address[1] & 0xc0) == 0x80)
 		{
 			ret |= IPV6_ADDR_LOCAL_UNICAST;
 		}
@@ -6683,7 +6738,7 @@ UINT GetIPAddrType6(IP *ip)
 		{
 			ret |= IPV6_ADDR_GLOBAL_UNICAST;
 
-			if (IsZero(&ip->ipv6_addr, 16))
+			if (IsZero(&ip->address, sizeof(ip->address)))
 			{
 				ret |= IPV6_ADDR_ZERO;
 			}
@@ -6693,7 +6748,7 @@ UINT GetIPAddrType6(IP *ip)
 
 				GetLoopbackAddress6(&loopback);
 
-				if (Cmp(ip->ipv6_addr, loopback.ipv6_addr, 16) == 0)
+				if (Cmp(ip->address, loopback.address, sizeof(ip->address)) == 0)
 				{
 					ret |= IPV6_ADDR_LOOPBACK;
 				}
@@ -6713,9 +6768,9 @@ void GetLoopbackAddress6(IP *ip)
 		return;
 	}
 
-	ZeroIP6(ip);
+	Zero(ip, sizeof(IP));
 
-	ip->ipv6_addr[15] = 0x01;
+	ip->address[15] = 0x01;
 }
 
 // All-nodes multicast address
@@ -6727,11 +6782,11 @@ void GetAllNodeMulticaseAddress6(IP *ip)
 		return;
 	}
 
-	ZeroIP6(ip);
+	Zero(ip, sizeof(IP));
 
-	ip->ipv6_addr[0] = 0xff;
-	ip->ipv6_addr[1] = 0x02;
-	ip->ipv6_addr[15] = 0x01;
+	ip->address[0] = 0xff;
+	ip->address[1] = 0x02;
+	ip->address[15] = 0x01;
 }
 
 // All-routers multicast address
@@ -6743,44 +6798,40 @@ void GetAllRouterMulticastAddress6(IP *ip)
 		return;
 	}
 
-	ZeroIP6(ip);
+	Zero(ip, sizeof(IP));
 
-	ip->ipv6_addr[0] = 0xff;
-	ip->ipv6_addr[1] = 0x02;
-	ip->ipv6_addr[15] = 0x02;
+	ip->address[0] = 0xff;
+	ip->address[1] = 0x02;
+	ip->address[15] = 0x02;
 }
 
 // Logical operation of the IPv4 address
 void IPAnd4(IP *dst, IP *a, IP *b)
 {
-	UINT i;
 	// Validate arguments
 	if (dst == NULL || a == NULL || b == NULL || IsIP4(a) == false || IsIP4(b) == false)
 	{
-		Zero(dst, sizeof(IP));
+		ZeroIP4(dst);
 		return;
 	}
 
-	i = IPToUINT(a) & IPToUINT(b);
-
-	UINTToIP(dst, i);
+	UINTToIP(dst, IPToUINT(a) & IPToUINT(b));
 }
 
 // Logical operation of the IPv6 address
 void IPAnd6(IP *dst, IP *a, IP *b)
 {
-	UINT i;
+	Zero(dst, sizeof(IP));
+
 	// Validate arguments
 	if (dst == NULL || IsIP6(a) == false || IsIP6(b) == false)
 	{
-		ZeroIP6(dst);
 		return;
 	}
 
-	ZeroIP6(dst);
-	for (i = 0; i < 16; i++)
+	for (BYTE i = 0; i < sizeof(dst->address); ++i)
 	{
-		dst->ipv6_addr[i] = a->ipv6_addr[i] & b->ipv6_addr[i];
+		dst->address[i] = a->address[i] & b->address[i];
 	}
 }
 
@@ -6792,17 +6843,17 @@ void IntToSubnetMask6(IP *ip, UINT i)
 	UINT z;
 	IP a;
 
-	ZeroIP6(&a);
+	Zero(&a, sizeof(IP));
 
-	for (z = 0; z < 16; z++)
+	for (z = 0; z < sizeof(a.address); ++z)
 	{
 		if (z < j)
 		{
-			a.ipv6_addr[z] = 0xff;
+			a.address[z] = 0xff;
 		}
 		else if (z == j)
 		{
-			a.ipv6_addr[z] = ~(0xff >> k);
+			a.address[z] = ~(0xff >> k);
 		}
 	}
 
@@ -6859,7 +6910,7 @@ void IPToStr6Inner(char *str, IP *ip)
 
 	for (i = 0; i < 8; i++)
 	{
-		Copy(&values[i], &a.ipv6_addr[i * 2], sizeof(USHORT));
+		Copy(&values[i], &a.address[i * 2], sizeof(USHORT));
 		values[i] = Endian16(values[i]);
 	}
 
@@ -6956,7 +7007,7 @@ bool StrToIP6(IP *ip, char *str)
 		return false;
 	}
 
-	ZeroIP6(&a);
+	Zero(&a, sizeof(a));
 
 	StrCpy(tmp, sizeof(tmp), str);
 	Trim(tmp);
@@ -7028,8 +7079,8 @@ bool StrToIP6(IP *ip, char *str)
 
 				IPItemStrToChars6(chars, str);
 
-				a.ipv6_addr[k++] = chars[0];
-				a.ipv6_addr[k++] = chars[1];
+				a.address[k++] = chars[0];
+				a.address[k++] = chars[1];
 			}
 		}
 
@@ -7185,18 +7236,9 @@ void ZeroIP4(IP *ip)
 	}
 
 	Zero(ip, sizeof(IP));
-}
 
-// Create an IPv6 address of all zero
-void ZeroIP6(IP *ip)
-{
-	// Validate arguments
-	if (ip == NULL)
-	{
-		return;
-	}
-
-	SetIP6(ip, NULL);
+	ip->address[10] = 0xff;
+	ip->address[11] = 0xff;
 }
 
 // Get the IP address of the localhost
@@ -7207,9 +7249,10 @@ void GetLocalHostIP6(IP *ip)
 	{
 		return;
 	}
-	ZeroIP6(ip);
 
-	ip->ipv6_addr[15] = 1;
+	Zero(ip, sizeof(IP));
+
+	ip->address[15] = 1;
 }
 void GetLocalHostIP4(IP *ip)
 {
@@ -7257,7 +7300,7 @@ bool IsLocalHostIP4(IP *ip)
 		return false;
 	}
 
-	if (ip->addr[0] == 127)
+	if (IPV4(ip->address)[0] == 127)
 	{
 		return true;
 	}
@@ -7311,9 +7354,9 @@ bool IPToIPv6Addr(IPV6_ADDR *addr, IP *ip)
 		return false;
 	}
 
-	for (i = 0; i < 16; i++)
+	for (i = 0; i < sizeof(addr->Value); ++i)
 	{
-		addr->Value[i] = ip->ipv6_addr[i];
+		addr->Value[i] = ip->address[i];
 	}
 
 	return true;
@@ -7323,45 +7366,20 @@ bool IPToIPv6Addr(IPV6_ADDR *addr, IP *ip)
 void SetIP6(IP *ip, UCHAR *value)
 {
 	// Validate arguments
-	if (ip == NULL)
+	if (ip == NULL || value == NULL)
 	{
 		return;
 	}
 
 	Zero(ip, sizeof(IP));
 
-	ip->addr[0] = 192;
-	ip->addr[1] = 0;
-	ip->addr[2] = 2;
-	ip->addr[3] = 254;
-
-	if (value != NULL)
+	for (BYTE i = 0; i < sizeof(ip->address); ++i)
 	{
-		UINT i;
-
-		for (i = 0; i < 16; i++)
-		{
-			ip->ipv6_addr[i] = value[i];
-		}
+		ip->address[i] = value[i];
 	}
 }
 
-// Check whether the specified address is a IPv6 address
-bool IsIP6(IP *ip)
-{
-	// Validate arguments
-	if (ip == NULL)
-	{
-		return false;
-	}
-
-	if (ip->addr[0] == 192 && ip->addr[1] == 0 && ip->addr[2] == 2 && ip->addr[3] == 254)
-	{
-		return true;
-	}
-
-	return false;
-}
+// Check whether the specified address is IPv4
 bool IsIP4(IP *ip)
 {
 	// Validate arguments
@@ -7370,7 +7388,17 @@ bool IsIP4(IP *ip)
 		return false;
 	}
 
-	return (IsIP6(ip) ? false : true);
+	if (IsZero(ip->address, 10) == false)
+	{
+		return false;
+	}
+
+	if (ip->address[10] != 0xff || ip->address[11] != 0xff)
+	{
+		return false;
+	}
+
+	return true;
 }
 
 // Copy the IP address
@@ -7383,7 +7411,6 @@ void CopyIP(IP *dst, IP *src)
 // Identify whether the IP address is a normal unicast address
 bool IsValidUnicastIPAddress4(IP *ip)
 {
-	UINT i;
 	// Validate arguments
 	if (IsIP4(ip) == false)
 	{
@@ -7395,17 +7422,18 @@ bool IsValidUnicastIPAddress4(IP *ip)
 		return false;
 	}
 
-	if (ip->addr[0] >= 224 && ip->addr[0] <= 239)
+	const BYTE *ipv4 = IPV4(ip->address);
+
+	if (ipv4[0] >= 224 && ipv4[0] <= 239)
 	{
 		// IPv4 Multicast
 		return false;
 	}
 
-
 	/// TODO: this is kinda incorrect, but for the correct parsing we need the netmask anyway
-	for (i = 0; i < 4; i++)
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
 	{
-		if (ip->addr[i] != 255)
+		if (ipv4[i] != 255)
 		{
 			return true;
 		}
@@ -7717,24 +7745,23 @@ bool NormalizeMacAddress(char *dst, UINT size, char *src)
 // Identify whether the IP address is empty
 bool IsZeroIP(IP *ip)
 {
-	return IsZeroIp(ip);
-}
-bool IsZeroIp(IP *ip)
-{
 	// Validate arguments
 	if (ip == NULL)
 	{
 		return true;
 	}
 
-	if (IsIP6(ip) == false)
+	if (IsZero(ip->address, sizeof(ip->address)))
 	{
-		return IsZero(ip->addr, sizeof(ip->addr));
+		return true;
 	}
-	else
+
+	if (IsIP4(ip))
 	{
-		return IsZero(ip->ipv6_addr, sizeof(ip->ipv6_addr));
+		return IsZero(IPV4(ip->address), IPV4_SIZE);
 	}
+
+	return false;
 }
 bool IsZeroIP6Addr(IPV6_ADDR *addr)
 {
@@ -8031,38 +8058,17 @@ bool IsSubnetMask32(UINT ip)
 // Turn on and off the non-blocking mode of the socket
 void UnixSetSocketNonBlockingMode(int fd, bool nonblock)
 {
-	UINT flag = 0;
 	// Validate arguments
 	if (fd == INVALID_SOCKET)
 	{
 		return;
 	}
 
-	if (nonblock)
+	const int flags = fcntl(fd, F_GETFL, 0);
+	if (flags != -1)
 	{
-		flag = 1;
+		fcntl(fd, F_SETFL, nonblock ? flags | O_NONBLOCK : flags & ~O_NONBLOCK);
 	}
-
-#ifdef	FIONBIO
-	ioctl(fd, FIONBIO, &flag);
-#else	// FIONBIO
-	{
-		int flag = fcntl(fd, F_GETFL, 0);
-		if (flag != -1)
-		{
-			if (nonblock)
-			{
-				flag |= O_NONBLOCK;
-			}
-			else
-			{
-				flag = flag & ~O_NONBLOCK;
-
-				fcntl(fd, F_SETFL, flag);
-			}
-		}
-	}
-#endif	// FIONBIO
 }
 
 // Do Nothing
@@ -8122,10 +8128,7 @@ bool UnixGetDefaultDns(IP *ip)
 			return true;
 		}
 
-		ip->addr[0] = 127;
-		ip->addr[1] = 0;
-		ip->addr[2] = 0;
-		ip->addr[3] = 1;
+		GetLocalHostIP4(ip);
 
 		b = ReadDump("/etc/resolv.conf");
 		if (b != NULL)
@@ -8140,7 +8143,7 @@ bool UnixGetDefaultDns(IP *ip)
 					if (StrCmpi(t->Token[0], "nameserver") == 0)
 					{
 						StrToIP(ip, t->Token[1]);
-						f = true;
+						f = IsIP4(ip);
 					}
 				}
 				FreeToken(t);
@@ -8781,9 +8784,7 @@ void UnixFreeSocketLibrary()
 
 #endif	// OS_UNIX
 
-#ifdef	OS_WIN32		// Code for Windows
-
-NETWORK_WIN32_FUNCTIONS *w32net;
+#ifdef OS_WIN32		// Code for Windows
 
 // Comparison of IP_ADAPTER_INDEX_MAP
 int CompareIpAdapterIndexMap(void *p1, void *p2)
@@ -8840,12 +8841,8 @@ bool Win32RenewAddress(void *a)
 	{
 		return false;
 	}
-	if (w32net->IpRenewAddress == NULL)
-	{
-		return false;
-	}
 
-	ret = w32net->IpRenewAddress(a);
+	ret = IpRenewAddress(a);
 
 	if (ret == NO_ERROR)
 	{
@@ -8867,12 +8864,12 @@ bool Win32ReleaseAddress(void *a)
 	{
 		return false;
 	}
-	if (w32net->IpReleaseAddress == NULL)
+	if (IpReleaseAddress == NULL)
 	{
 		return false;
 	}
 
-	ret = w32net->IpReleaseAddress(a);
+	ret = IpReleaseAddress(a);
 
 	if (ret == NO_ERROR)
 	{
@@ -9017,7 +9014,7 @@ bool Win32GetAdapterFromGuid(void *a, char *guid)
 {
 	bool ret = false;
 	IP_INTERFACE_INFO *info;
-	UINT size;
+	ULONG size;
 	int i;
 	LIST *o;
 	wchar_t tmp[MAX_SIZE];
@@ -9027,23 +9024,19 @@ bool Win32GetAdapterFromGuid(void *a, char *guid)
 	{
 		return false;
 	}
-	if (w32net->GetInterfaceInfo == NULL)
-	{
-		return false;
-	}
 
 	UniFormat(tmp, sizeof(tmp), L"\\DEVICE\\TCPIP_%S", guid);
 
 	size = sizeof(IP_INTERFACE_INFO);
 	info = ZeroMallocFast(size);
 
-	if (w32net->GetInterfaceInfo(info, &size) == ERROR_INSUFFICIENT_BUFFER)
+	if (GetInterfaceInfo(info, &size) == ERROR_INSUFFICIENT_BUFFER)
 	{
 		Free(info);
 		info = ZeroMallocFast(size);
 	}
 
-	if (w32net->GetInterfaceInfo(info, &size) != NO_ERROR)
+	if (GetInterfaceInfo(info, &size) != NO_ERROR)
 	{
 		Free(info);
 		return false;
@@ -9085,124 +9078,12 @@ void Win32FlushDnsCache()
 	Run("ipconfig.exe", "/flushdns", true, false);
 }
 
-// Update the DHCP address of the specified LAN card
-void Win32RenewDhcp9x(UINT if_id)
-{
-	IP_INTERFACE_INFO *info;
-	UINT size;
-	int i;
-	LIST *o;
-	// Validate arguments
-	if (if_id == 0)
-	{
-		return;
-	}
-
-	size = sizeof(IP_INTERFACE_INFO);
-	info = ZeroMallocFast(size);
-
-	if (w32net->GetInterfaceInfo(info, &size) == ERROR_INSUFFICIENT_BUFFER)
-	{
-		Free(info);
-		info = ZeroMallocFast(size);
-	}
-
-	if (w32net->GetInterfaceInfo(info, &size) != NO_ERROR)
-	{
-		Free(info);
-		return;
-	}
-
-	o = NewListFast(CompareIpAdapterIndexMap);
-
-	for (i = 0; i < info->NumAdapters; i++)
-	{
-		IP_ADAPTER_INDEX_MAP *a = &info->Adapter[i];
-
-		Add(o, a);
-	}
-
-	Sort(o);
-
-	for (i = 0; i < (int)(LIST_NUM(o)); i++)
-	{
-		IP_ADAPTER_INDEX_MAP *a = LIST_DATA(o, i);
-
-		if (a->Index == if_id)
-		{
-			char arg[MAX_PATH];
-			Format(arg, sizeof(arg), "/renew %u", i);
-			Run("ipconfig.exe", arg, true, false);
-		}
-	}
-
-	ReleaseList(o);
-
-	Free(info);
-}
-
-// Release the DHCP address of the specified LAN card
-void Win32ReleaseDhcp9x(UINT if_id, bool wait)
-{
-	IP_INTERFACE_INFO *info;
-	UINT size;
-	int i;
-	LIST *o;
-	// Validate arguments
-	if (if_id == 0)
-	{
-		return;
-	}
-
-	size = sizeof(IP_INTERFACE_INFO);
-	info = ZeroMallocFast(size);
-
-	if (w32net->GetInterfaceInfo(info, &size) == ERROR_INSUFFICIENT_BUFFER)
-	{
-		Free(info);
-		info = ZeroMallocFast(size);
-	}
-
-	if (w32net->GetInterfaceInfo(info, &size) != NO_ERROR)
-	{
-		Free(info);
-		return;
-	}
-
-	o = NewListFast(CompareIpAdapterIndexMap);
-
-	for (i = 0; i < info->NumAdapters; i++)
-	{
-		IP_ADAPTER_INDEX_MAP *a = &info->Adapter[i];
-
-		Add(o, a);
-	}
-
-	Sort(o);
-
-	for (i = 0; i < (int)(LIST_NUM(o)); i++)
-	{
-		IP_ADAPTER_INDEX_MAP *a = LIST_DATA(o, i);
-
-		if (a->Index == if_id)
-		{
-			char arg[MAX_PATH];
-			Format(arg, sizeof(arg), "/release %u", i);
-			Run("ipconfig.exe", arg, true, wait);
-		}
-	}
-
-	ReleaseList(o);
-
-	Free(info);
-}
-
 // Enumerate a list of virtual LAN cards that contains the specified string
 char **Win32EnumVLan(char *tag_name)
 {
 	MIB_IFTABLE *p;
 	UINT ret;
-	UINT size_needed;
+	ULONG size_needed;
 	UINT num_retry = 0;
 	UINT i;
 	LIST *o;
@@ -9218,7 +9099,7 @@ RETRY:
 	size_needed = 0;
 
 	// Examine the needed size
-	ret = w32net->GetIfTable(p, &size_needed, 0);
+	ret = GetIfTable(p, &size_needed, 0);
 	if (ret == ERROR_INSUFFICIENT_BUFFER)
 	{
 		// Re-allocate the memory block of the needed size
@@ -9234,7 +9115,7 @@ FAILED:
 	}
 
 	// Actually get
-	ret = w32net->GetIfTable(p, &size_needed, FALSE);
+	ret = GetIfTable(p, &size_needed, FALSE);
 	if (ret != NO_ERROR)
 	{
 		// Acquisition failure
@@ -9281,8 +9162,8 @@ FAILED:
 UINT Win32GetVLanInterfaceID(char *instance_name)
 {
 	MIB_IFTABLE *p;
-	UINT ret;
-	UINT size_needed;
+	BOOL ret;
+	ULONG size_needed;
 	UINT num_retry = 0;
 	UINT i;
 	char ps_miniport_str[MAX_SIZE];
@@ -9299,7 +9180,7 @@ RETRY:
 	size_needed = 0;
 
 	// Examine the needed size
-	ret = w32net->GetIfTable(p, &size_needed, 0);
+	ret = GetIfTable(p, &size_needed, 0);
 	if (ret == ERROR_INSUFFICIENT_BUFFER)
 	{
 		// Re-allocate the memory block of the needed size
@@ -9316,7 +9197,7 @@ FAILED:
 	}
 
 	// Actually get
-	ret = w32net->GetIfTable(p, &size_needed, FALSE);
+	ret = GetIfTable(p, &size_needed, FALSE);
 	if (ret != NO_ERROR)
 	{
 		// Acquisition failure
@@ -9373,7 +9254,7 @@ bool Win32GetDnsSuffix(char *domain, UINT size)
 {
 	IP_ADAPTER_ADDRESSES_XP *info;
 	IP_ADAPTER_ADDRESSES_XP *cur;
-	UINT info_size;
+	ULONG info_size;
 	bool ret = false;
 	// Validate arguments
 	ClearStr(domain, size);
@@ -9381,19 +9262,15 @@ bool Win32GetDnsSuffix(char *domain, UINT size)
 	{
 		return false;
 	}
-	if (w32net->GetAdaptersAddresses == NULL)
-	{
-		return false;
-	}
 
 	info_size = 0;
 	info = ZeroMalloc(sizeof(IP_ADAPTER_ADDRESSES_XP));
-	if (w32net->GetAdaptersAddresses(AF_INET, 0, NULL, info, &info_size) == ERROR_BUFFER_OVERFLOW)
+	if (GetAdaptersAddresses(AF_INET, 0, NULL, info, &info_size) == ERROR_BUFFER_OVERFLOW)
 	{
 		Free(info);
 		info = ZeroMalloc(info_size);
 	}
-	if (w32net->GetAdaptersAddresses(AF_INET, 0, NULL, info, &info_size) != NO_ERROR)
+	if (GetAdaptersAddresses(AF_INET, 0, NULL, info, &info_size) != NO_ERROR)
 	{
 		Free(info);
 		return false;
@@ -9422,7 +9299,7 @@ bool Win32GetDnsSuffix(char *domain, UINT size)
 bool Win32GetDefaultDns(IP *ip, char *domain, UINT size)
 {
 	FIXED_INFO *info;
-	UINT info_size;
+	ULONG info_size;
 	char *dns_name;
 	// Validate arguments
 	ClearStr(domain, size);
@@ -9431,24 +9308,15 @@ bool Win32GetDefaultDns(IP *ip, char *domain, UINT size)
 		return false;
 	}
 	Zero(ip, sizeof(IP));
-	if (w32net->GetNetworkParams == NULL)
-	{
-		return false;
-	}
+
 	info_size = 0;
 	info = ZeroMallocFast(sizeof(FIXED_INFO));
-	if (w32net->GetNetworkParams(info, &info_size) == ERROR_BUFFER_OVERFLOW)
+	if (GetNetworkParams(info, &info_size) == ERROR_BUFFER_OVERFLOW)
 	{
 		Free(info);
 		info = ZeroMallocFast(info_size);
 	}
-	if (w32net->GetNetworkParams(info, &info_size) != NO_ERROR)
-	{
-		Free(info);
-		return false;
-	}
-
-	if (info->DnsServerList.IpAddress.String == NULL)
+	if (GetNetworkParams(info, &info_size) != NO_ERROR)
 	{
 		Free(info);
 		return false;
@@ -9468,43 +9336,29 @@ bool Win32GetDefaultDns(IP *ip, char *domain, UINT size)
 	return true;
 }
 
-// IP conversion function for Win32
-void Win32UINTToIP(IP *ip, UINT i)
+// Remove a routing entry from the routing table (For Vista and later)
+void Win32DeleteRouteEntry2(ROUTE_ENTRY *e)
 {
-	UINTToIP(ip, i);
-}
-
-// IP conversion function for Win32
-UINT Win32IPToUINT(IP *ip)
-{
-	return IPToUINT(ip);
-}
-
-// Remove a routing entry from the routing table
-void Win32DeleteRouteEntry(ROUTE_ENTRY *e)
-{
-	MIB_IPFORWARDROW *p;
+	MIB_IPFORWARD_ROW2 *p;
 	// Validate arguments
 	if (e == NULL)
 	{
 		return;
 	}
 
-	p = ZeroMallocFast(sizeof(MIB_IPFORWARDROW));
-	Win32RouteEntryToIpForwardRow(p, e);
+	p = ZeroMallocFast(sizeof(MIB_IPFORWARD_ROW2));
+	Win32RouteEntryToIpForwardRow2(p, e);
 
-	// Delete
-	w32net->DeleteIpForwardEntry(p);
-
+	DeleteIpForwardEntry2(p);
 	Free(p);
 }
 
-// Add a routing entry to the routing table
-bool Win32AddRouteEntry(ROUTE_ENTRY *e, bool *already_exists)
+// Add a routing entry to the routing table (For Vista and later)
+bool Win32AddRouteEntry2(ROUTE_ENTRY *e, bool *already_exists)
 {
 	bool ret = false;
 	bool dummy = false;
-	MIB_IPFORWARDROW *p;
+	MIB_IPFORWARD_ROW2 *p;
 	UINT err = 0;
 	// Validate arguments
 	if (e == NULL)
@@ -9518,22 +9372,21 @@ bool Win32AddRouteEntry(ROUTE_ENTRY *e, bool *already_exists)
 
 	*already_exists = false;
 
-	p = ZeroMallocFast(sizeof(MIB_IPFORWARDROW));
-	Win32RouteEntryToIpForwardRow(p, e);
+	p = ZeroMallocFast(sizeof(MIB_IPFORWARD_ROW2));
+	Win32RouteEntryToIpForwardRow2(p, e);
 
-	// Adding
-	err = w32net->CreateIpForwardEntry(p);
+	err = CreateIpForwardEntry2(p);
 	if (err != 0)
 	{
 		if (err == ERROR_OBJECT_ALREADY_EXISTS)
 		{
-			Debug("CreateIpForwardEntry: Already Exists\n");
+			Debug("CreateIpForwardEntry2: Already Exists\n");
 			*already_exists = true;
 			ret = true;
 		}
 		else
 		{
-			Debug("CreateIpForwardEntry Error: %u\n", err);
+			Debug("CreateIpForwardEntry2 Error: %u\n", err);
 			ret = false;
 		}
 	}
@@ -9547,61 +9400,64 @@ bool Win32AddRouteEntry(ROUTE_ENTRY *e, bool *already_exists)
 	return ret;
 }
 
-// Get the routing table
-ROUTE_TABLE *Win32GetRouteTable()
+// Get the routing table (For Vista and later)
+ROUTE_TABLE *Win32GetRouteTable2(bool ipv4, bool ipv6)
 {
 	ROUTE_TABLE *t = ZeroMallocFast(sizeof(ROUTE_TABLE));
-	MIB_IPFORWARDTABLE *p;
+	MIB_IPFORWARD_TABLE2 *p = NULL;
 	UINT ret;
-	UINT size_needed;
 	UINT num_retry = 0;
 	LIST *o;
 	UINT i;
 	ROUTE_ENTRY *e;
+	ADDRESS_FAMILY family;
+
+	if (ipv4 && ipv6)
+	{
+		family = AF_UNSPEC;
+	}
+	else if (ipv6)
+	{
+		family = AF_INET6;
+	}
+	else
+	{
+		family = AF_INET;
+	}
 
 RETRY:
-	p = ZeroMallocFast(sizeof(MIB_IFTABLE));
-	size_needed = 0;
-
-	// Examine the needed size
-	ret = w32net->GetIpForwardTable(p, &size_needed, 0);
-	if (ret == ERROR_INSUFFICIENT_BUFFER)
-	{
-		// Re-allocate the memory block of the needed size
-		Free(p);
-		p = ZeroMallocFast(size_needed);
-	}
-	else if (ret != NO_ERROR)
-	{
-		// Acquisition failure
-FAILED:
-		Free(p);
-		t->Entry = MallocFast(0);
-		return t;
-	}
-
 	// Actually get
-	ret = w32net->GetIpForwardTable(p, &size_needed, FALSE);
+	ret = GetIpForwardTable2(family, &p);
 	if (ret != NO_ERROR)
 	{
 		// Acquisition failure
 		if ((++num_retry) >= 5)
 		{
-			goto FAILED;
+			FreeMibTable(p);
+			t->Entry = MallocFast(0);
+			return t;
 		}
-		Free(p);
+		FreeMibTable(p);
 		goto RETRY;
 	}
 
 	// Add to the list along
 	o = NewListFast(Win32CompareRouteEntryByMetric);
-	for (i = 0; i < p->dwNumEntries; i++)
+	for (i = 0; i < p->NumEntries; i++)
 	{
 		e = ZeroMallocFast(sizeof(ROUTE_ENTRY));
-		Win32IpForwardRowToRouteEntry(e, &p->table[i]);
-		Add(o, e);
+		Win32IpForwardRow2ToRouteEntry(e, &p->Table[i]);
+
+		if (e->Active)
+		{
+			Add(o, e);
+		}
+		else
+		{
+			FreeRouteEntry(e);
+		}
 	}
-	Free(p);
+	FreeMibTable(p);
 
 	// Sort by metric
 	Sort(o);
@@ -9645,91 +9501,100 @@ int Win32CompareRouteEntryByMetric(void *p1, void *p2)
 	}
 }
 
-// Convert the ROUTE_ENTRY to a MIB_IPFORWARDROW
-void Win32RouteEntryToIpForwardRow(void *ip_forward_row, ROUTE_ENTRY *entry)
+// Convert the ROUTE_ENTRY to a MIB_IPFORWARD_ROW2 (For Vista and later)
+void Win32RouteEntryToIpForwardRow2(void *ip_forward_row, ROUTE_ENTRY *entry)
 {
-	MIB_IPFORWARDROW *r;
+	MIB_IPFORWARD_ROW2 *r;
 	// Validate arguments
 	if (entry == NULL || ip_forward_row == NULL)
 	{
 		return;
 	}
 
-	r = (MIB_IPFORWARDROW *)ip_forward_row;
-	Zero(r, sizeof(MIB_IPFORWARDROW));
+	r = (MIB_IPFORWARD_ROW2 *)ip_forward_row;
+	InitializeIpForwardEntry(r);
 
-	// IP address
-	r->dwForwardDest = Win32IPToUINT(&entry->DestIP);
-	// Subnet mask
-	r->dwForwardMask = Win32IPToUINT(&entry->DestMask);
-	// Gateway IP address
-	r->dwForwardNextHop = Win32IPToUINT(&entry->GatewayIP);
-	// Local routing flag
-	if (entry->LocalRouting)
+	if (IsIP4(&entry->DestIP))
 	{
-		// Local
-		r->dwForwardType = 3;
+		// IP address
+		r->DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+		IPToInAddr(&r->DestinationPrefix.Prefix.Ipv4.sin_addr, &entry->DestIP);
+		// Subnet mask
+		r->DestinationPrefix.PrefixLength = SubnetMaskToInt4(&entry->DestMask);
+		// Gateway IP address
+		r->NextHop.Ipv4.sin_family = AF_INET;
+		IPToInAddr(&r->NextHop.Ipv4.sin_addr, &entry->GatewayIP);
 	}
 	else
 	{
-		// Remote router
-		r->dwForwardType = 4;
+		// IP address
+		r->DestinationPrefix.Prefix.Ipv6.sin6_family = AF_INET6;
+		IPToInAddr6(&r->DestinationPrefix.Prefix.Ipv6.sin6_addr, &entry->DestIP);
+		// Subnet mask
+		r->DestinationPrefix.PrefixLength = SubnetMaskToInt6(&entry->DestMask);
+		// Gateway IP address
+		r->NextHop.Ipv6.sin6_family = AF_INET6;
+		IPToInAddr6(&r->NextHop.Ipv6.sin6_addr, &entry->GatewayIP);
 	}
-	// Protocol
-	r->dwForwardProto = r->dwForwardType - 1;	// Subtract by 1 in most cases
-	if (entry->PPPConnection)
-	{
-		// Isn't this a PPP? Danger!
-		r->dwForwardProto++;
-	}
-	// Metric
-	r->dwForwardMetric1 = entry->Metric;
 
-	if (MsIsVista() == false)
+	// Metric offset
+	if (entry->Metric >= entry->IfMetric)
 	{
-		r->dwForwardMetric2 = r->dwForwardMetric3 = r->dwForwardMetric4 = r->dwForwardMetric5 = INFINITE;
+		r->Metric = entry->Metric - entry->IfMetric;
 	}
 	else
 	{
-		r->dwForwardMetric2 = r->dwForwardMetric3 = r->dwForwardMetric4 = r->dwForwardMetric5 = 0;
-		r->dwForwardAge = 163240;
+		r->Metric = 0;
 	}
 
 	// Interface ID
-	r->dwForwardIfIndex = entry->InterfaceID;
+	r->InterfaceIndex = entry->InterfaceID;
 
-	Debug("Win32RouteEntryToIpForwardRow()\n");
-	Debug(" r->dwForwardDest=%X\n", r->dwForwardDest);
-	Debug(" r->dwForwardMask=%X\n", r->dwForwardMask);
-	Debug(" r->dwForwardNextHop=%X\n", r->dwForwardNextHop);
-	Debug(" r->dwForwardType=%u\n", r->dwForwardType);
-	Debug(" r->dwForwardProto=%u\n", r->dwForwardProto);
-	Debug(" r->dwForwardMetric1=%u\n", r->dwForwardMetric1);
-	Debug(" r->dwForwardMetric2=%u\n", r->dwForwardMetric2);
-	Debug(" r->dwForwardIfIndex=%u\n", r->dwForwardIfIndex);
+	Debug("Win32RouteEntryToIpForwardRow2()\n");
 }
 
-// Convert the MIB_IPFORWARDROW to a ROUTE_ENTRY
-void Win32IpForwardRowToRouteEntry(ROUTE_ENTRY *entry, void *ip_forward_row)
+// Convert the MIB_IPFORWARD_ROW2 to a ROUTE_ENTRY (For Vista and later)
+void Win32IpForwardRow2ToRouteEntry(ROUTE_ENTRY *entry, void *ip_forward_row)
 {
-	MIB_IPFORWARDROW *r;
+	MIB_IPFORWARD_ROW2 *r;
 	// Validate arguments
 	if (entry == NULL || ip_forward_row == NULL)
 	{
 		return;
 	}
 
-	r = (MIB_IPFORWARDROW *)ip_forward_row;
+	r = (MIB_IPFORWARD_ROW2 *)ip_forward_row;
 
 	Zero(entry, sizeof(ROUTE_ENTRY));
-	// IP address
-	Win32UINTToIP(&entry->DestIP, r->dwForwardDest);
-	// Subnet mask
-	Win32UINTToIP(&entry->DestMask, r->dwForwardMask);
-	// Gateway IP address
-	Win32UINTToIP(&entry->GatewayIP, r->dwForwardNextHop);
+
+	MIB_IPINTERFACE_ROW *p;
+	p = ZeroMallocFast(sizeof(MIB_IPINTERFACE_ROW));
+
+	if (((struct sockaddr *)&r->DestinationPrefix.Prefix)->sa_family != AF_INET6)
+	{
+		// IP address
+		InAddrToIP(&entry->DestIP, &r->DestinationPrefix.Prefix.Ipv4.sin_addr);
+		// Subnet mask
+		IntToSubnetMask4(&entry->DestMask, r->DestinationPrefix.PrefixLength);
+		// Gateway IP address
+		InAddrToIP(&entry->GatewayIP, &r->NextHop.Ipv4.sin_addr);
+		// Interface
+		p->Family = AF_INET;
+	}
+	else
+	{
+		// IP address
+		InAddrToIP6(&entry->DestIP, &r->DestinationPrefix.Prefix.Ipv6.sin6_addr);
+		// Subnet mask
+		IntToSubnetMask6(&entry->DestMask, r->DestinationPrefix.PrefixLength);
+		// Gateway IP address
+		InAddrToIP6(&entry->GatewayIP, &r->NextHop.Ipv6.sin6_addr);
+		// Interface
+		p->Family = AF_INET6;
+	}
+
 	// Local routing flag
-	if (r->dwForwardType == 3)
+	if (IsZeroIP(&entry->GatewayIP))
 	{
 		entry->LocalRouting = true;
 	}
@@ -9737,15 +9602,28 @@ void Win32IpForwardRowToRouteEntry(ROUTE_ENTRY *entry, void *ip_forward_row)
 	{
 		entry->LocalRouting = false;
 	}
-	if (entry->LocalRouting && r->dwForwardProto == 3)
+	if (entry->LocalRouting && r->Protocol == 3)
 	{
 		// PPP. Danger!
 		entry->PPPConnection = true;
 	}
+
 	// Metric
-	entry->Metric = r->dwForwardMetric1;
+	p->InterfaceIndex = r->InterfaceIndex;
+	if (GetIpInterfaceEntry(p) == NO_ERROR)
+	{
+		entry->IfMetric = p->Metric;
+		entry->Metric = r->Metric + p->Metric;
+		entry->Active = p->Connected;
+	}
+	else
+	{
+		entry->Metric = r->Metric;
+	}
+	Free(p);
+
 	// Interface ID
-	entry->InterfaceID = r->dwForwardIfIndex;
+	entry->InterfaceID = r->InterfaceIndex;
 }
 
 // Initializing the socket library
@@ -9754,144 +9632,11 @@ void Win32InitSocketLibrary()
 	WSADATA data;
 	Zero(&data, sizeof(data));
 	WSAStartup(MAKEWORD(2, 2), &data);
-
-	// Load the DLL functions
-	w32net = ZeroMalloc(sizeof(NETWORK_WIN32_FUNCTIONS));
-	w32net->hIpHlpApi32 = LoadLibrary("iphlpapi.dll");
-	w32net->hIcmp = LoadLibrary("icmp.dll");
-
-	if (w32net->hIpHlpApi32 != NULL)
-	{
-		w32net->CreateIpForwardEntry =
-		    (DWORD (__stdcall *)(PMIB_IPFORWARDROW))
-		    GetProcAddress(w32net->hIpHlpApi32, "CreateIpForwardEntry");
-
-		w32net->DeleteIpForwardEntry =
-		    (DWORD (__stdcall *)(PMIB_IPFORWARDROW))
-		    GetProcAddress(w32net->hIpHlpApi32, "DeleteIpForwardEntry");
-
-		w32net->GetIfTable =
-		    (DWORD (__stdcall *)(PMIB_IFTABLE, PULONG, BOOL))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetIfTable");
-
-		w32net->GetIfTable2 =
-		    (DWORD (__stdcall *)(void **))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetIfTable2");
-
-		w32net->FreeMibTable =
-		    (void (__stdcall *)(PVOID))
-		    GetProcAddress(w32net->hIpHlpApi32, "FreeMibTable");
-
-		w32net->GetIpForwardTable =
-		    (DWORD (__stdcall *)(PMIB_IPFORWARDTABLE, PULONG, BOOL))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetIpForwardTable");
-
-		w32net->GetNetworkParams =
-		    (DWORD (__stdcall *)(PFIXED_INFO,PULONG))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetNetworkParams");
-
-		w32net->GetAdaptersAddresses =
-		    (ULONG (__stdcall *)(ULONG,ULONG,PVOID,PIP_ADAPTER_ADDRESSES,PULONG))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetAdaptersAddresses");
-
-		w32net->IpRenewAddress =
-		    (DWORD (__stdcall *)(PIP_ADAPTER_INDEX_MAP))
-		    GetProcAddress(w32net->hIpHlpApi32, "IpRenewAddress");
-
-		w32net->IpReleaseAddress =
-		    (DWORD (__stdcall *)(PIP_ADAPTER_INDEX_MAP))
-		    GetProcAddress(w32net->hIpHlpApi32, "IpReleaseAddress");
-
-		w32net->GetInterfaceInfo =
-		    (DWORD (__stdcall *)(PIP_INTERFACE_INFO, PULONG))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetInterfaceInfo");
-
-		w32net->GetAdaptersInfo =
-		    (DWORD (__stdcall *)(PIP_ADAPTER_INFO, PULONG))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetAdaptersInfo");
-
-		w32net->GetExtendedTcpTable =
-		    (DWORD (__stdcall *)(PVOID,PDWORD,BOOL,ULONG,_TCP_TABLE_CLASS,ULONG))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetExtendedTcpTable");
-
-		w32net->AllocateAndGetTcpExTableFromStack =
-		    (DWORD (__stdcall *)(PVOID *,BOOL,HANDLE,DWORD,DWORD))
-		    GetProcAddress(w32net->hIpHlpApi32, "AllocateAndGetTcpExTableFromStack");
-
-		w32net->GetTcpTable =
-		    (DWORD (__stdcall *)(PMIB_TCPTABLE,PDWORD,BOOL))
-		    GetProcAddress(w32net->hIpHlpApi32, "GetTcpTable");
-
-		w32net->NotifyRouteChange =
-		    (DWORD (__stdcall *)(PHANDLE,LPOVERLAPPED))
-		    GetProcAddress(w32net->hIpHlpApi32, "NotifyRouteChange");
-
-		w32net->CancelIPChangeNotify =
-		    (BOOL (__stdcall *)(LPOVERLAPPED))
-		    GetProcAddress(w32net->hIpHlpApi32, "CancelIPChangeNotify");
-
-		w32net->NhpAllocateAndGetInterfaceInfoFromStack =
-		    (DWORD (__stdcall *)(IP_INTERFACE_NAME_INFO **,PDWORD,BOOL,HANDLE,DWORD))
-		    GetProcAddress(w32net->hIpHlpApi32, "NhpAllocateAndGetInterfaceInfoFromStack");
-
-		w32net->IcmpCreateFile =
-		    (HANDLE (__stdcall *)())
-		    GetProcAddress(w32net->hIpHlpApi32, "IcmpCreateFile");
-
-		w32net->IcmpCloseHandle =
-		    (BOOL (__stdcall *)(HANDLE))
-		    GetProcAddress(w32net->hIpHlpApi32, "IcmpCloseHandle");
-
-		w32net->IcmpSendEcho =
-		    (DWORD (__stdcall *)(HANDLE,IPAddr,LPVOID,WORD,PIP_OPTION_INFORMATION,LPVOID,DWORD,DWORD))
-		    GetProcAddress(w32net->hIpHlpApi32, "IcmpSendEcho");
-	}
-
-	if (w32net->hIcmp != NULL)
-	{
-		if (w32net->IcmpCreateFile == NULL || w32net->IcmpCloseHandle == NULL || w32net->IcmpSendEcho == NULL)
-		{
-			w32net->IcmpCreateFile =
-			    (HANDLE (__stdcall *)())
-			    GetProcAddress(w32net->hIcmp, "IcmpCreateFile");
-
-			w32net->IcmpCloseHandle =
-			    (BOOL (__stdcall *)(HANDLE))
-			    GetProcAddress(w32net->hIcmp, "IcmpCloseHandle");
-
-			w32net->IcmpSendEcho =
-			    (DWORD (__stdcall *)(HANDLE,IPAddr,LPVOID,WORD,PIP_OPTION_INFORMATION,LPVOID,DWORD,DWORD))
-			    GetProcAddress(w32net->hIcmp, "IcmpSendEcho");
-		}
-	}
-
-	if (w32net->IcmpCreateFile == NULL || w32net->IcmpCloseHandle == NULL || w32net->IcmpSendEcho == NULL)
-	{
-		w32net->IcmpCreateFile = NULL;
-		w32net->IcmpCloseHandle = NULL;
-		w32net->IcmpSendEcho = NULL;
-	}
 }
 
 // Release of the socket library
 void Win32FreeSocketLibrary()
 {
-	if (w32net != NULL)
-	{
-		if (w32net->hIpHlpApi32 != NULL)
-		{
-			FreeLibrary(w32net->hIpHlpApi32);
-		}
-
-		if (w32net->hIcmp != NULL)
-		{
-			FreeLibrary(w32net->hIcmp);
-		}
-
-		Free(w32net);
-		w32net = NULL;
-	}
-
 	WSACleanup();
 }
 
@@ -10176,142 +9921,36 @@ bool IsIPv6Supported()
 #endif	// NO_IPV6
 }
 
-// Get the host name from the host cache
-bool GetHostCache(char *hostname, UINT size, IP *ip)
+// Check whether an IPv6 address is configured on any interface
+bool HasIPv6Address()
 {
-	bool ret;
-	// Validate arguments
-	if (hostname == NULL || ip == NULL)
-	{
-		return false;
-	}
+	LIST *o;
+	UINT i;
+	bool ret = false;
+
+	o = GetHostIPAddressList();
 
 	ret = false;
 
-	LockList(HostCacheList);
+	for (i = 0; i < LIST_NUM(o); i++)
 	{
-		HOSTCACHE t, *c;
-		Zero(&t, sizeof(t));
-		Copy(&t.IpAddress, ip, sizeof(IP));
+		IP *p = LIST_DATA(o, i);
 
-		c = Search(HostCacheList, &t);
-		if (c != NULL)
+		if (IsIP6(p))
 		{
-			if (IsEmptyStr(c->HostName) == false)
+			UINT type = GetIPAddrType6(p);
+			if ((type & IPV6_ADDR_GLOBAL_UNICAST) && ((type & IPV6_ADDR_ZERO) == 0) && ((type & IPV6_ADDR_LOOPBACK) == 0))
 			{
 				ret = true;
-				StrCpy(hostname, size, c->HostName);
+				break;
 			}
-			else
-			{
-				ret = true;
-				StrCpy(hostname, size, "");
-			}
+
 		}
 	}
-	UnlockList(HostCacheList);
+
+	FreeHostIPAddressList(o);
 
 	return ret;
-}
-
-// Add to the host name cache
-void AddHostCache(IP *ip, char *hostname)
-{
-	// Validate arguments
-	if (ip == NULL || hostname == NULL)
-	{
-		return;
-	}
-	if (IsNetworkNameCacheEnabled() == false)
-	{
-		return;
-	}
-
-	LockList(HostCacheList);
-	{
-		HOSTCACHE t, *c;
-		UINT i;
-		LIST *o;
-
-		Zero(&t, sizeof(t));
-		Copy(&t.IpAddress, ip, sizeof(IP));
-
-		c = Search(HostCacheList, &t);
-		if (c == NULL)
-		{
-			c = ZeroMalloc(sizeof(HOSTCACHE));
-			Copy(&c->IpAddress, ip, sizeof(IP));
-			Add(HostCacheList, c);
-		}
-
-		StrCpy(c->HostName, sizeof(c->HostName), hostname);
-		c->Expires = Tick64() + (UINT64)EXPIRES_HOSTNAME;
-
-		o = NewListFast(NULL);
-
-		for (i = 0; i < LIST_NUM(HostCacheList); i++)
-		{
-			HOSTCACHE *c = LIST_DATA(HostCacheList, i);
-
-			if (c->Expires <= Tick64())
-			{
-				Add(o, c);
-			}
-		}
-
-		for (i = 0; i < LIST_NUM(o); i++)
-		{
-			HOSTCACHE *c = LIST_DATA(o, i);
-
-			if (Delete(HostCacheList, c))
-			{
-				Free(c);
-			}
-		}
-
-		ReleaseList(o);
-	}
-	UnlockList(HostCacheList);
-}
-
-// Comparison of host name cache entries
-int CompareHostCache(void *p1, void *p2)
-{
-	HOSTCACHE *c1, *c2;
-	if (p1 == NULL || p2 == NULL)
-	{
-		return 0;
-	}
-	c1 = *(HOSTCACHE **)p1;
-	c2 = *(HOSTCACHE **)p2;
-	if (c1 == NULL || c2 == NULL)
-	{
-		return 0;
-	}
-
-	return CmpIpAddr(&c1->IpAddress, &c2->IpAddress);
-}
-
-// Release of the host name cache
-void FreeHostCache()
-{
-	UINT i;
-
-	for (i = 0; i < LIST_NUM(HostCacheList); i++)
-	{
-		HOSTCACHE *c = LIST_DATA(HostCacheList, i);
-
-		Free(c);
-	}
-
-	ReleaseList(HostCacheList);
-	HostCacheList = NULL;
-}
-
-// Initialization of the host name cache
-void InitHostCache()
-{
-	HostCacheList = NewList(CompareHostCache);
 }
 
 // Add the thread to the thread waiting list
@@ -10641,23 +10280,12 @@ ROUTE_ENTRY *GetBestRouteEntryFromRouteTableEx(ROUTE_TABLE *table, IP *ip, UINT 
 		return NULL;
 	}
 
-	if (IsIP6(ip))
-	{
-		// IPv6 is not supported
-		return NULL;
-	}
-
 	// Select routing table entry by following rule
 	// 1. Largest subnet mask
 	// 2. Smallest metric value
 	for (i = 0; i < table->NumEntry; i++)
 	{
 		ROUTE_ENTRY *e = table->Entry[i];
-		UINT dest, net, mask;
-
-		dest = IPToUINT(ip);
-		net = IPToUINT(&e->DestIP);
-		mask = IPToUINT(&e->DestMask);
 
 		if (exclude_if_id != 0)
 		{
@@ -10668,10 +10296,10 @@ ROUTE_ENTRY *GetBestRouteEntryFromRouteTableEx(ROUTE_TABLE *table, IP *ip, UINT 
 		}
 
 		// Mask test
-		if ((dest & mask) == (net & mask))
+		if (IsInSameNetwork(ip, &e->DestIP, &e->DestMask))
 		{
 			// Calculate the score
-			UINT score_high32 = mask;
+			UINT score_high32 = SubnetMaskToInt(&e->DestMask);
 			UINT score_low32 = 0xFFFFFFFF - e->Metric;
 			UINT64 score64 = (UINT64)score_high32 * (UINT64)0x80000000 * (UINT64)2 + (UINT64)score_low32;
 			if (score64 == 0)
@@ -10702,37 +10330,24 @@ ROUTE_ENTRY *GetBestRouteEntryFromRouteTableEx(ROUTE_TABLE *table, IP *ip, UINT 
 
 	if (tmp != NULL)
 	{
-		UINT dest, gateway, mask;
-
 		// Generate an entry
 		ret = ZeroMallocFast(sizeof(ROUTE_ENTRY));
 
 		Copy(&ret->DestIP, ip, sizeof(IP));
-		ret->DestMask.addr[0] = 255;
-		ret->DestMask.addr[1] = 255;
-		ret->DestMask.addr[2] = 255;
-		ret->DestMask.addr[3] = 255;
+		if (IsIP4(ip))
+		{
+			IntToSubnetMask4(&ret->DestMask, 32);
+		}
+		else
+		{
+			IntToSubnetMask6(&ret->DestMask, 128);
+		}
 		Copy(&ret->GatewayIP, &tmp->GatewayIP, sizeof(IP));
 		ret->InterfaceID = tmp->InterfaceID;
 		ret->LocalRouting = tmp->LocalRouting;
-		ret->OldIfMetric = tmp->Metric;
-		ret->Metric = 1;
+		ret->Metric = tmp->Metric;
+		ret->IfMetric = tmp->IfMetric;
 		ret->PPPConnection = tmp->PPPConnection;
-
-		// Calculation related to routing control
-		dest = IPToUINT(&tmp->DestIP);
-		gateway = IPToUINT(&tmp->GatewayIP);
-		mask = IPToUINT(&tmp->DestMask);
-		if ((dest & mask) == (gateway & mask))
-		{
-#ifdef	OS_WIN32
-			if (MsIsVista() == false)
-			{
-				// Adjust for Windows
-				ret->PPPConnection = true;
-			}
-#endif	// OS_WIN32
-		}
 	}
 
 	return ret;
@@ -10889,9 +10504,9 @@ void RouteToStr(char *str, UINT str_size, ROUTE_ENTRY *e)
 	IPToStr(dest_mask, sizeof(dest_mask), &e->DestMask);
 	IPToStr(gateway_ip, sizeof(gateway_ip), &e->GatewayIP);
 
-	Format(str, str_size, "%s/%s %s m=%u oif=%u if=%u lo=%u p=%u",
+	Format(str, str_size, "%s/%s %s m=%u ifm=%u if=%u lo=%u p=%u",
 	       dest_ip, dest_mask, gateway_ip,
-	       e->Metric, e->OldIfMetric, e->InterfaceID,
+	       e->Metric, e->IfMetric, e->InterfaceID,
 	       e->LocalRouting, e->PPPConnection);
 }
 
@@ -10900,7 +10515,7 @@ void DeleteRouteEntry(ROUTE_ENTRY *e)
 {
 	Debug("DeleteRouteEntry();\n");
 #ifdef	OS_WIN32
-	Win32DeleteRouteEntry(e);
+	Win32DeleteRouteEntry2(e);
 #else	// OS_WIN32
 	UnixDeleteRouteEntry(e);
 #endif
@@ -10917,7 +10532,7 @@ bool AddRouteEntryEx(ROUTE_ENTRY *e, bool *already_exists)
 	bool ret = false;
 	Debug("AddRouteEntryEx();\n");
 #ifdef	OS_WIN32
-	ret = Win32AddRouteEntry(e, already_exists);
+	ret = Win32AddRouteEntry2(e, already_exists);
 #else	// OS_WIN32
 	ret = UnixAddRouteEntry(e, already_exists);
 #endif
@@ -10933,7 +10548,7 @@ ROUTE_TABLE *GetRouteTable()
 	UCHAR hash[MD5_SIZE];
 
 #ifdef	OS_WIN32
-	t = Win32GetRouteTable();
+	t = Win32GetRouteTable2(true, true);
 #else	//OS_WIN32
 	t = UnixGetRouteTable();
 #endif	// OS_WIN32
@@ -11029,6 +10644,10 @@ UINT RecvFrom(SOCK *sock, IP *src_addr, UINT *src_port, void *data, UINT size)
 
 		return (UINT)ret;
 	}
+	else if (ret == 0)
+	{
+		return SOCK_LATER;
+	}
 	else
 	{
 #ifdef	OS_WIN32
@@ -11112,6 +10731,10 @@ UINT RecvFrom6(SOCK *sock, IP *src_addr, UINT *src_port, void *data, UINT size)
 		Unlock(sock->lock);
 
 		return (UINT)ret;
+	}
+	else if (ret == 0)
+	{
+		return SOCK_LATER;
 	}
 	else
 	{
@@ -11198,14 +10821,14 @@ UINT SendToEx(SOCK *sock, IP *dest_addr, UINT dest_port, void *data, UINT size, 
 	}
 	IPToInAddr(&addr.sin_addr, dest_addr);
 
-	if ((dest_addr->addr[0] == 255 && dest_addr->addr[1] == 255 &&
-	        dest_addr->addr[2] == 255 && dest_addr->addr[3] == 255) ||
-	        (dest_addr->addr[0] >= 224 && dest_addr->addr[0] <= 239)
-	        || broadcast)
+	const BYTE *ipv4 = IPV4(dest_addr->address);
+	if ((ipv4[0] == 255 && ipv4[1] == 255 && ipv4[2] == 255 && ipv4[3] == 255) ||
+		(ipv4[0] >= 224 && ipv4[0] <= 239) ||
+		broadcast)
 	{
 		if (sock->UdpBroadcast == false)
 		{
-			bool yes = true;
+			UINT yes = 1;
 
 			sock->UdpBroadcast = true;
 
@@ -11234,7 +10857,7 @@ UINT SendToEx(SOCK *sock, IP *dest_addr, UINT dest_port, void *data, UINT size, 
 			Debug("SendTo Error; %u\n", e);
 		}
 #else	// OS_WIN32
-		if (errno == ECONNREFUSED || errno == ECONNRESET || errno == EMSGSIZE || errno == ENOBUFS || errno == ENOMEM || errno == EINTR)
+		if (errno == ECONNREFUSED || errno == ECONNRESET || errno == EMSGSIZE || errno == ENOBUFS || errno == ENOMEM || errno == EINTR || errno == EINVAL)
 		{
 			sock->IgnoreSendErr = true;
 		}
@@ -11304,7 +10927,7 @@ UINT SendTo6Ex(SOCK *sock, IP *dest_addr, UINT dest_port, void *data, UINT size,
 	{
 		if (sock->UdpBroadcast == false)
 		{
-			bool yes = true;
+			UINT yes = 1;
 
 			sock->UdpBroadcast = true;
 
@@ -11326,10 +10949,6 @@ UINT SendTo6Ex(SOCK *sock, IP *dest_addr, UINT dest_port, void *data, UINT size,
 		else if (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS)
 		{
 			return SOCK_LATER;
-		}
-		else
-		{
-			UINT e = WSAGetLastError();
 		}
 #else	// OS_WIN32
 		if (errno == ECONNREFUSED || errno == ECONNRESET || errno == EMSGSIZE || errno == ENOBUFS || errno == ENOMEM || errno == EINTR)
@@ -11557,14 +11176,14 @@ SOCK *NewUDP4(UINT port, IP *ip)
 		// Failure
 		if (port != 0)
 		{
-			bool true_flag = true;
-			(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+			UINT true_flag = 1;
+			(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 			if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0)
 			{
-				bool false_flag = false;
-				(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&false_flag, sizeof(bool));
+				UINT false_flag = 0;
+				(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&false_flag, sizeof(false_flag));
 #ifdef	SO_EXCLUSIVEADDRUSE
-				(void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&true_flag, sizeof(bool));
+				(void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&true_flag, sizeof(true_flag));
 #endif	// SO_EXCLUSIVEADDRUSE
 				if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0)
 				{
@@ -11597,7 +11216,7 @@ SOCK *NewUDP4(UINT port, IP *ip)
 
 	if (IS_SPECIAL_PORT(port))
 	{
-		bool no = false;
+		UINT no = 0;
 		(void)setsockopt(sock->socket, IPPROTO_IP, IP_HDRINCL, (char *)&no, sizeof(no));
 
 		sock->IsRawSocket = true;
@@ -11649,19 +11268,24 @@ SOCK *NewUDP6(UINT port, IP *ip)
 		addr.sin6_scope_id = ip->ipv6_scope_id;
 	}
 
+	UINT true_flag = 1;
+	UINT false_flag = 0;
+#ifdef	OS_UNIX
+	// It is necessary to set the IPv6 Only flag on a UNIX system
+	(void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &true_flag, sizeof(true_flag));
+#endif	// OS_UNIX
+
 	if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0)
 	{
 		// Failure
 		if (port != 0)
 		{
-			bool true_flag = true;
-			(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+			(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 			if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0)
 			{
-				bool false_flag = false;
-				(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&false_flag, sizeof(bool));
+				(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&false_flag, sizeof(false_flag));
 #ifdef	SO_EXCLUSIVEADDRUSE
-				(void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&true_flag, sizeof(bool));
+				(void)setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&true_flag, sizeof(true_flag));
 #endif	// SO_EXCLUSIVEADDRUSE
 				if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0)
 				{
@@ -11695,7 +11319,7 @@ SOCK *NewUDP6(UINT port, IP *ip)
 
 	if (IS_SPECIAL_PORT(port))
 	{
-		bool no = false;
+		UINT no = 0;
 #ifdef	IPV6_HDRINCL
 		(void)setsockopt(sock->socket, IPPROTO_IP, IPV6_HDRINCL, (char *)&no, sizeof(no));
 #endif	// IPV6_HDRINCL
@@ -12035,16 +11659,7 @@ bool AddChainSslCert(struct ssl_ctx_st *ctx, X *x)
 
 	if (x_copy != NULL)
 	{
-		if (x_copy->root_cert)
-		{
-			X509_STORE *store = SSL_CTX_get_cert_store(ctx);
-			X509_STORE_add_cert(store, x_copy->x509);
-			X509_free(x_copy->x509);
-		}
-		else
-		{
-			SSL_CTX_add_extra_chain_cert(ctx, x_copy->x509);
-		}
+		SSL_CTX_add_extra_chain_cert(ctx, x_copy->x509);
 		x_copy->do_not_free = true;
 
 		ret = true;
@@ -12062,10 +11677,20 @@ bool StartSSL(SOCK *sock, X *x, K *priv)
 }
 bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 {
+	return StartSSLEx2(sock, x, priv, NULL, ssl_timeout, sni_hostname);
+}
+bool StartSSLEx2(SOCK *sock, X *x, K *priv, LIST *chain, UINT ssl_timeout, char *sni_hostname)
+{
+	return StartSSLEx3(sock, x, priv, chain, ssl_timeout, sni_hostname, NULL, NULL);
+}
+bool StartSSLEx3(SOCK *sock, X *x, K *priv, LIST *chain, UINT ssl_timeout, char *sni_hostname, SSL_VERIFY_OPTION *ssl_option, UINT *ssl_err)
+{
 	X509 *x509;
 	EVP_PKEY *key;
 	UINT prev_timeout = 1024;
 	SSL_CTX *ssl_ctx;
+	UINT dummy_err = 0;
+	long ssl_verify_err;
 
 #ifdef UNIX_SOLARIS
 	SOCKET_TIMEOUT_PARAM *ttparam;
@@ -12076,6 +11701,10 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 	{
 		Debug("StartSSL Error: #0\n");
 		return false;
+	}
+	if (ssl_err == NULL)
+	{
+		ssl_err = &dummy_err;
 	}
 	if (sock->Connected && sock->Type == SOCK_INPROC && sock->ListenMode == false)
 	{
@@ -12115,17 +11744,15 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 	}
 
 	ssl_ctx = NewSSLCtx(sock->ServerMode);
+	if (ssl_ctx == NULL)
+	{
+		return false;
+	}
 
 	Lock(openssl_lock);
 	{
 		if (sock->ServerMode)
 		{
-			SSL_CTX_set_ssl_version(ssl_ctx, SSLv23_server_method());
-
-#ifdef	SSL_OP_NO_SSLv3
-			SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv3);
-#endif	// SSL_OP_NO_SSLv3
-
 #ifdef	SSL_OP_NO_TLSv1
 			if (sock->SslAcceptSettings.Tls_Disable1_0)
 			{
@@ -12147,20 +11774,98 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 			}
 #endif	// SSL_OP_NO_TLSv1_2
 
+#ifdef	SSL_OP_NO_TLSv1_3
+			if (sock->SslAcceptSettings.Tls_Disable1_3)
+			{
+				SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_TLSv1_3);
+			}
+#endif	// SSL_OP_NO_TLSv1_3
+
 			Unlock(openssl_lock);
-			AddChainSslCertOnDirectory(ssl_ctx);
+			if (chain == NULL)
+			{
+				AddChainSslCertOnDirectory(ssl_ctx);
+			}
+			else
+			{
+				UINT i;
+				X *x;
+				LockList(chain);
+				{
+					for (i = 0;i < LIST_NUM(chain);i++)
+					{
+						x = LIST_DATA(chain, i);
+						AddChainSslCert(ssl_ctx, x);
+					}
+				}
+				UnlockList(chain);
+			}
 			Lock(openssl_lock);
 		}
 		else
 		{
-			SSL_CTX_set_ssl_version(ssl_ctx, SSLv23_client_method());
+			// Client mode
+			if (ssl_option != NULL && ssl_option->VerifyPeer)
+			{
+				// Add default trust store
+				X509_STORE* store = SSL_CTX_get_cert_store(ssl_ctx);
+				if (ssl_option->AddDefaultCA)
+				{
+#ifdef	OS_WIN32
+					HCERTSTORE hStore = CertOpenSystemStore(0, "ROOT");
+					if (hStore != NULL)
+					{
+						PCCERT_CONTEXT pContext = NULL;
+						while ((pContext = CertEnumCertificatesInStore(hStore, pContext)))
+						{
+							X509 *x509 = d2i_X509(NULL, (const unsigned char**)&pContext->pbCertEncoded, pContext->cbCertEncoded);
+							if (x509 != NULL)
+							{
+								X509_STORE_add_cert(store, x509);
+								X509_free(x509);
+							}
+						}
+						CertCloseStore(hStore, 0);
+					}
+#else
+					SSL_CTX_set_default_verify_paths(ssl_ctx);
+#endif
+				}
 
-#ifdef	SSL_OP_NO_SSLv3
-			SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv3);
-#endif	// SSL_OP_NO_SSLv3
+				// Add trust CA specified by user
+				UINT i;
+				for (i = 0; i < LIST_NUM(ssl_option->CaList); ++i)
+				{
+					X *ca = LIST_DATA(ssl_option->CaList, i);
+					X509_STORE_add_cert(store, ca->x509);
+				}
+
+				// Allow intermediate CA to be trusted
+				X509_VERIFY_PARAM *vpm = SSL_CTX_get0_param(ssl_ctx);
+				X509_VERIFY_PARAM_set_flags(vpm, X509_V_FLAG_PARTIAL_CHAIN);
+
+				// Enable hostname verification (by default CN is only checked if SAN is not available)
+				if (ssl_option->VerifyHostname && IsEmptyStr(sni_hostname) == false)
+				{
+					X509_VERIFY_PARAM_set1_host(vpm, sni_hostname, StrLen(sni_hostname));
+				}
+			}
 		}
 
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+		if (sock->SslAcceptSettings.Override_Security_Level)
+		{
+			SSL_CTX_set_security_level(ssl_ctx, sock->SslAcceptSettings.Override_Security_Level_Value);
+		}
+#endif
+
 		sock->ssl = SSL_new(ssl_ctx);
+
+		if (sock->ssl == NULL)
+		{
+			return false;
+		}
+
 		SSL_set_fd(sock->ssl, (int)sock->socket);
 
 #ifdef	SSL_CTRL_SET_TLSEXT_HOSTNAME
@@ -12206,6 +11911,10 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 		Unlock(openssl_lock);
 	}
 
+	#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+		SSL_set1_groups_list(sock->ssl, PQ_GROUP_LIST);
+	#endif
+	
 	if (sock->ServerMode)
 	{
 //		Lock(ssl_connect_lock);
@@ -12228,6 +11937,29 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 			// SSL-Accept failure
 			Lock(openssl_lock);
 			{
+				unsigned long err;
+				while (err = ERR_get_error())
+				{
+					Debug("SSL_accept error %X: %s\n", err, ERR_reason_error_string(err));
+					if (ERR_GET_LIB(err) == ERR_LIB_SSL)
+					{
+						switch (ERR_GET_REASON(err))
+						{
+						case SSL_R_UNSUPPORTED_PROTOCOL:
+						case SSL_R_VERSION_TOO_LOW:
+#if defined(SSL_R_VERSION_TOO_HIGH)
+						case SSL_R_VERSION_TOO_HIGH:
+#endif
+							*ssl_err = 150;	// ERR_SSL_PROTOCOL_VERSION
+							break;
+						case SSL_R_NO_SHARED_CIPHER:
+							*ssl_err = 151; // ERR_SSL_SHARED_CIPHER
+							break;
+						default:
+							*ssl_err = 152; // ERR_SSL_HANDSHAKE
+						}
+					}
+				}
 				SSL_free(sock->ssl);
 				sock->ssl = NULL;
 			}
@@ -12262,17 +11994,36 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 		//		Unlock(ssl_connect_lock);
 	}
 	else
-	{
+	{	
 		prev_timeout = GetTimeout(sock);
 		SetTimeout(sock, ssl_timeout);
-		Lock(ssl_connect_lock);
 		// Client mode
 		if (SSL_connect(sock->ssl) <= 0)
 		{
-			Unlock(ssl_connect_lock);
 			// SSL-connect failure
 			Lock(openssl_lock);
 			{
+				unsigned long err;
+				while (err = ERR_get_error())
+				{
+					Debug("SSL_connect error %X: %s\n", err, ERR_reason_error_string(err));
+					if (ERR_GET_LIB(err) == ERR_LIB_SSL)
+					{
+						switch (ERR_GET_REASON(err))
+						{
+						case SSL_R_UNSUPPORTED_PROTOCOL:
+						case SSL_R_VERSION_TOO_LOW:
+#if defined(SSL_R_VERSION_TOO_HIGH)
+						case SSL_R_VERSION_TOO_HIGH:
+#endif
+						case SSL_R_TLSV1_ALERT_PROTOCOL_VERSION:
+							*ssl_err = 150;	// ERR_SSL_PROTOCOL_VERSION
+							break;
+						default:
+							*ssl_err = 152; // ERR_SSL_HANDSHAKE
+						}
+					}
+				}
 				SSL_free(sock->ssl);
 				sock->ssl = NULL;
 			}
@@ -12284,7 +12035,6 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 			FreeSSLCtx(ssl_ctx);
 			return false;
 		}
-		Unlock(ssl_connect_lock);
 		SetTimeout(sock, prev_timeout);
 	}
 
@@ -12295,7 +12045,7 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 	Lock(openssl_lock);
 	{
 		x509 = SSL_get_peer_certificate(sock->ssl);
-
+		ssl_verify_err = SSL_get_verify_result(sock->ssl);
 		sock->SslVersion = SSL_get_version(sock->ssl);
 	}
 	Unlock(openssl_lock);
@@ -12309,6 +12059,49 @@ bool StartSSLEx(SOCK *sock, X *x, K *priv, UINT ssl_timeout, char *sni_hostname)
 	{
 		// Got a certificate
 		sock->RemoteX = X509ToX(x509);
+	}
+
+	// Check verification error
+	if (ssl_option != NULL && ssl_option->VerifyPeer)
+	{
+		if (ssl_verify_err != X509_V_OK)
+		{
+			// Clear any error if matching saved certificate and not expired
+			if (ssl_option->SavedCert != NULL && sock->RemoteX != NULL && CheckXDateNow(sock->RemoteX) && CompareX(ssl_option->SavedCert, sock->RemoteX))
+			{
+				ssl_verify_err = X509_V_OK;
+			}
+			else
+			{
+				Debug("StartSSL: SSL verification error %d\n", ssl_verify_err);
+				switch (ssl_verify_err)
+				{
+				case X509_V_ERR_CERT_HAS_EXPIRED:
+					*ssl_err = 106;	// ERR_SERVER_CERT_EXPIRES
+					break;
+				case X509_V_ERR_HOSTNAME_MISMATCH:
+					*ssl_err = 149;	// ERR_HOSTNAME_MISMATCH
+					break;
+				default:
+					*ssl_err = 85;	// ERR_CERT_NOT_TRUSTED
+				}
+
+				if (ssl_option->PromptOnVerifyFail == false)
+				{
+					// SSL verify failure
+					Lock(openssl_lock);
+					{
+						SSL_free(sock->ssl);
+						sock->ssl = NULL;
+					}
+					Unlock(openssl_lock);
+
+					Unlock(sock->ssl_lock);
+					FreeSSLCtx(ssl_ctx);
+					return false;
+				}
+			}
+		}
 	}
 
 	// Get the certificate of local host
@@ -12502,9 +12295,15 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 				Debug("%s %u SecureRecv() Disconnect\n", __FILE__, __LINE__);
 				return 0;
 			}
+			ERR_clear_error();
 			ret = SSL_peek(ssl, &c, sizeof(c));
 		}
 		Unlock(sock->ssl_lock);
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+		// 2021/09/10: After OpenSSL 3.x.x, both 0 and negative values might mean retryable.
+		// See: https://github.com/openssl/openssl/blob/435981cbadad2c58c35bacd30ca5d8b4c9bea72f/doc/man3/SSL_read.pod
+		// > Old documentation indicated a difference between 0 and -1, and that -1 was retryable.
+		// > You should instead call SSL_get_error() to find out if it's retryable.
 		if (ret == 0)
 		{
 			// The communication have been disconnected
@@ -12512,7 +12311,8 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 			Debug("%s %u SecureRecv() Disconnect\n", __FILE__, __LINE__);
 			return 0;
 		}
-		if (ret < 0)
+#endif
+		if (ret <= 0)
 		{
 			// An error has occurred
 			e = SSL_get_error(ssl, ret);
@@ -12520,14 +12320,18 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 			{
 				if (e == SSL_ERROR_SSL
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
-				        &&
-				        sock->ssl->s3->send_alert[0] == SSL3_AL_FATAL &&
-				        sock->ssl->s3->send_alert[0] != sock->Ssl_Init_Async_SendAlert[0] &&
-				        sock->ssl->s3->send_alert[1] != sock->Ssl_Init_Async_SendAlert[1]
+					&&
+					sock->ssl->s3->send_alert[0] == SSL3_AL_FATAL &&
+					sock->ssl->s3->send_alert[0] != sock->Ssl_Init_Async_SendAlert[0] &&
+					sock->ssl->s3->send_alert[1] != sock->Ssl_Init_Async_SendAlert[1]
 #endif
-				   )
+					)
 				{
-					Debug("%s %u SSL Fatal Error on ASYNC socket !!!\n", __FILE__, __LINE__);
+					UINT ssl_err_no;
+					while (ssl_err_no = ERR_get_error()){
+						Debug("%s %u SSL_ERROR_SSL on ASYNC socket !!! ssl_err_no = %u: '%s'\n", __FILE__, __LINE__, ssl_err_no, ERR_error_string(ssl_err_no, NULL));
+					};
+
 					Disconnect(sock);
 					return 0;
 				}
@@ -12554,14 +12358,15 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 		}
 #endif	// OS_UNIX
 
-// Run the time-out thread for SOLARIS
+		// Run the time-out thread for SOLARIS
 #ifdef UNIX_SOLARIS
 		ttparam = NewSocketTimeout(sock);
 #endif // UNIX_SOLARIS
 
+		ERR_clear_error();
 		ret = SSL_read(ssl, data, size);
 
-// Stop the timeout thread
+		// Stop the timeout thread
 #ifdef UNIX_SOLARIS
 		FreeSocketTimeout(ttparam);
 #endif // UNIX_SOLARIS
@@ -12574,7 +12379,11 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 		}
 #endif	// OS_UNIX
 
-		if (ret < 0)
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+		if (ret < 0) // OpenSSL version < 3.0.0
+#else
+		if (ret <= 0) // OpenSSL version >= 3.0.0
+#endif
 		{
 			e = SSL_get_error(ssl, ret);
 		}
@@ -12597,6 +12406,12 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 
 		return (UINT)ret;
 	}
+
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+	// 2021/09/10: After OpenSSL 3.x.x, both 0 and negative values might mean retryable.
+	// See: https://github.com/openssl/openssl/blob/435981cbadad2c58c35bacd30ca5d8b4c9bea72f/doc/man3/SSL_read.pod
+	// > Old documentation indicated a difference between 0 and -1, and that -1 was retryable.
+	// > You should instead call SSL_get_error() to find out if it's retryable.
 	if (ret == 0)
 	{
 		// Disconnect the communication
@@ -12604,20 +12419,26 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 		//Debug("%s %u SecureRecv() Disconnect\n", __FILE__, __LINE__);
 		return 0;
 	}
+#endif
+
 	if (sock->AsyncMode)
 	{
 		if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_SSL)
 		{
 			if (e == SSL_ERROR_SSL
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
-			        &&
-			        sock->ssl->s3->send_alert[0] == SSL3_AL_FATAL &&
-			        sock->ssl->s3->send_alert[0] != sock->Ssl_Init_Async_SendAlert[0] &&
-			        sock->ssl->s3->send_alert[1] != sock->Ssl_Init_Async_SendAlert[1]
+				&&
+				sock->ssl->s3->send_alert[0] == SSL3_AL_FATAL &&
+				sock->ssl->s3->send_alert[0] != sock->Ssl_Init_Async_SendAlert[0] &&
+				sock->ssl->s3->send_alert[1] != sock->Ssl_Init_Async_SendAlert[1]
 #endif
-			   )
+				)
 			{
-				Debug("%s %u SSL Fatal Error on ASYNC socket !!!\n", __FILE__, __LINE__);
+				UINT ssl_err_no;
+				while (ssl_err_no = ERR_get_error()) {
+					Debug("%s %u SSL_ERROR_SSL on ASYNC socket !!! ssl_err_no = %u: '%s'\n", __FILE__, __LINE__, ssl_err_no, ERR_error_string(ssl_err_no, NULL));
+				};
+
 				Disconnect(sock);
 				return 0;
 			}
@@ -12626,8 +12447,8 @@ UINT SecureRecv(SOCK *sock, void *data, UINT size)
 			return SOCK_LATER;
 		}
 	}
+	Debug("%s %u e=%u SecureRecv() Disconnect\n", __FILE__, __LINE__, e);
 	Disconnect(sock);
-	Debug("%s %u SecureRecv() Disconnect\n", __FILE__, __LINE__);
 	return 0;
 }
 
@@ -12654,8 +12475,13 @@ UINT SecureSend(SOCK *sock, void *data, UINT size)
 			return 0;
 		}
 
+		ERR_clear_error();
 		ret = SSL_write(ssl, data, size);
-		if (ret < 0)
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+		if (ret < 0) // OpenSSL version < 3.0.0
+#else
+		if (ret <= 0) // OpenSSL version >= 3.0.0
+#endif
 		{
 			e = SSL_get_error(ssl, ret);
 		}
@@ -12677,6 +12503,8 @@ UINT SecureSend(SOCK *sock, void *data, UINT size)
 		sock->WriteBlocked = false;
 		return (UINT)ret;
 	}
+
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
 	if (ret == 0)
 	{
 		// Disconnect
@@ -12684,18 +12512,29 @@ UINT SecureSend(SOCK *sock, void *data, UINT size)
 		Disconnect(sock);
 		return 0;
 	}
+#endif
 
 	if (sock->AsyncMode)
 	{
 		// Confirmation of the error value
 		if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE || e == SSL_ERROR_SSL)
 		{
+			if (e == SSL_ERROR_SSL)
+			{
+				UINT ssl_err_no;
+				while (ssl_err_no = ERR_get_error()) {
+					Debug("%s %u SSL_ERROR_SSL on ASYNC socket !!! ssl_err_no = %u: '%s'\n", __FILE__, __LINE__, ssl_err_no, ERR_error_string(ssl_err_no, NULL));
+				};
+
+				Disconnect(sock);
+				return 0;
+			}
+
 			sock->WriteBlocked = true;
 			return SOCK_LATER;
 		}
-		Debug("%s %u e=%u\n", __FILE__, __LINE__, e);
 	}
-	//Debug("%s %u SecureSend() Disconnect\n", __FILE__, __LINE__);
+	Debug("%s %u e=%u SecureSend() Disconnect\n", __FILE__, __LINE__, e);
 	Disconnect(sock);
 	return 0;
 }
@@ -13040,7 +12879,7 @@ SOCK *Accept(SOCK *sock)
 	SOCKET s, new_socket;
 	int size;
 	struct sockaddr_in addr;
-	bool true_flag = true;
+	UINT true_flag = 1;
 	// Validate arguments
 	if (sock == NULL)
 	{
@@ -13127,7 +12966,7 @@ SOCK *Accept(SOCK *sock)
 	ret->SecureMode = false;
 
 	// Configuring the TCP options
-	(void)setsockopt(ret->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(bool));
+	(void)setsockopt(ret->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(true_flag));
 
 	// Initialization of the time-out value
 	SetTimeout(ret, TIMEOUT_INFINITE);
@@ -13165,7 +13004,6 @@ SOCK *Accept6(SOCK *sock)
 	SOCKET s, new_socket;
 	int size;
 	struct sockaddr_in6 addr;
-	bool true_flag = true;
 	// Validate arguments
 	if (sock == NULL)
 	{
@@ -13240,7 +13078,8 @@ SOCK *Accept6(SOCK *sock)
 	ret->SecureMode = false;
 
 	// Configuring the TCP options
-	(void)setsockopt(ret->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(bool));
+	UINT true_flag = 1;
+	(void)setsockopt(ret->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(true_flag));
 
 	// Initialize the time-out value
 	SetTimeout(ret, TIMEOUT_INFINITE);
@@ -13277,11 +13116,14 @@ SOCK *ListenEx6(UINT port, bool local_only)
 }
 SOCK *ListenEx62(UINT port, bool local_only, bool enable_ca)
 {
+	return ListenEx63(port, local_only, enable_ca, NULL);
+}
+SOCK *ListenEx63(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
+{
 	SOCKET s;
 	SOCK *sock;
 	struct sockaddr_in6 addr;
 	struct in6_addr in;
-	bool true_flag = true;
 	IP localhost;
 	UINT backlog = SOMAXCONN;
 	// Validate arguments
@@ -13290,20 +13132,24 @@ SOCK *ListenEx62(UINT port, bool local_only, bool enable_ca)
 		return NULL;
 	}
 
-#ifdef	OS_WIN32
-	if (MsIsVista() == false)
-	{
-		// Disable the Conditional Accept due to a bug in Windows
-		enable_ca = false;
-	}
-#endif	// OS_WIN32
-
 	// Initialization
 	Zero(&addr, sizeof(addr));
 	Zero(&in, sizeof(in));
 	GetLocalHostIP6(&localhost);
 
 	addr.sin6_port = htons((UINT)port);
+	if (listen_ip == NULL || IsZeroIP(listen_ip))
+	{
+		addr.sin6_addr = in6addr_any;
+	}
+	else if (IsIP6(listen_ip))
+	{
+		IPToInAddr6(&addr.sin6_addr, listen_ip);
+	}
+	else
+	{
+		return NULL;
+	}
 	addr.sin6_family = AF_INET6;
 
 	if (local_only)
@@ -13320,15 +13166,13 @@ SOCK *ListenEx62(UINT port, bool local_only, bool enable_ca)
 		return NULL;
 	}
 
+	UINT true_flag = 1;
 #ifdef	OS_UNIX
 	// It is necessary to set the IPv6 Only flag on a UNIX system
 	(void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &true_flag, sizeof(true_flag));
-#endif	// OS_UNIX
-
-#ifdef	OS_UNIX
 	// This only have enabled for UNIX system since there is a bug
 	// in the implementation of REUSEADDR in Windows OS
-	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 #endif	// OS_UNIX
 
 	if (bind(s, (struct sockaddr *)&addr, sizeof(struct sockaddr_in6)) != 0)
@@ -13338,17 +13182,12 @@ SOCK *ListenEx62(UINT port, bool local_only, bool enable_ca)
 		return NULL;
 	}
 
-#ifdef	OS_WIN32
+#ifdef OS_WIN32
 	if (enable_ca)
 	{
-		if (MsIsWinXPOrGreater())
-		{
-			setsockopt(s, SOL_SOCKET, SO_CONDITIONAL_ACCEPT, (char *)&true_flag, sizeof(bool));
-
-			backlog = 1;
-		}
+		backlog = 1;
 	}
-#endif	// OS_WIN32
+#endif
 
 	if (listen(s, backlog))
 	{
@@ -13389,7 +13228,6 @@ SOCK *ListenEx2(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
 	SOCK *sock;
 	struct sockaddr_in addr;
 	struct in_addr in;
-	bool true_flag = true;
 	IP localhost;
 	UINT backlog = SOMAXCONN;
 	// Validate arguments
@@ -13398,27 +13236,23 @@ SOCK *ListenEx2(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
 		return NULL;
 	}
 
-#ifdef	OS_WIN32
-	if (MsIsVista() == false)
-	{
-		// Disable the Conditional Accept due to a bug in Windows
-		enable_ca = false;
-	}
-#endif	// OS_WIN32
-
 	// Initialization
 	Zero(&addr, sizeof(addr));
 	Zero(&in, sizeof(in));
 	SetIP(&localhost, 127, 0, 0, 1);
 
 	addr.sin_port = htons((UINT)port);
-	if (listen_ip == NULL)
+	if (listen_ip == NULL || IsZeroIP(listen_ip))
 	{
 		*((UINT *)&addr.sin_addr) = htonl(INADDR_ANY);
 	}
-	else
+	else if (IsIP4(listen_ip))
 	{
 		IPToInAddr(&addr.sin_addr, listen_ip);
+	}
+	else
+	{
+		return NULL;
 	}
 	addr.sin_family = AF_INET;
 
@@ -13436,10 +13270,11 @@ SOCK *ListenEx2(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
 		return NULL;
 	}
 
+	UINT true_flag = 1;
 #ifdef	OS_UNIX
 	// This only have enabled for UNIX system since there is a bug
 	// in the implementation of REUSEADDR in Windows OS
-	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+	(void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 #endif	// OS_UNIX
 
 	if (bind(s, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) != 0)
@@ -13452,12 +13287,8 @@ SOCK *ListenEx2(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
 #ifdef	OS_WIN32
 	if (enable_ca)
 	{
-		if (MsIsWinXPOrGreater())
-		{
-			setsockopt(s, SOL_SOCKET, SO_CONDITIONAL_ACCEPT, (char *)&true_flag, sizeof(bool));
-
-			backlog = 1;
-		}
+		setsockopt(s, SOL_SOCKET, SO_CONDITIONAL_ACCEPT, (char *)&true_flag, sizeof(true_flag));
+		backlog = 1;
 	}
 #endif	// OS_WIN32
 
@@ -13488,8 +13319,6 @@ SOCK *ListenEx2(UINT port, bool local_only, bool enable_ca, IP *listen_ip)
 void Disconnect(SOCK *sock)
 {
 	SOCKET s;
-	bool true_flag = true;
-	bool false_flag = false;
 	// Validate arguments
 	if (sock == NULL)
 	{
@@ -13562,11 +13391,13 @@ void Disconnect(SOCK *sock)
 		{
 			// Forced disconnection flag
 #ifdef	SO_DONTLINGER
-			(void)setsockopt(sock->socket, SOL_SOCKET, SO_DONTLINGER, (char *)&true_flag, sizeof(bool));
+			UINT true_flag = 1;
+			(void)setsockopt(sock->socket, SOL_SOCKET, SO_DONTLINGER, (char *)&true_flag, sizeof(true_flag));
 #else	// SO_DONTLINGER
-			(void)setsockopt(sock->socket, SOL_SOCKET, SO_LINGER, (char *)&false_flag, sizeof(bool));
+			UINT false_flag = 0;
+			(void)setsockopt(sock->socket, SOL_SOCKET, SO_LINGER, (char *)&false_flag, sizeof(false_flag));
 #endif	// SO_DONTLINGER
-//			setsockopt(sock->socket, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+//			setsockopt(sock->socket, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 		}
 
 		// TCP socket
@@ -13879,6 +13710,70 @@ int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool
 	}
 }
 #else
+#if 0
+LPSTR PrintError(int ErrorCode)
+{
+	static char Message[1024];
+
+	// If this program was multithreaded, we'd want to use
+	// FORMAT_MESSAGE_ALLOCATE_BUFFER instead of a static buffer here.
+	// (And of course, free the buffer when we were done with it)
+
+	FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS |
+		FORMAT_MESSAGE_MAX_WIDTH_MASK, NULL, ErrorCode,
+		MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+		(LPSTR)Message, 1024, NULL);
+	return Message;
+}
+#else
+char *PrintError(int ErrorCode)
+{
+	char *Message;
+	switch (ErrorCode) {
+	case WSAEFAULT:
+		Message = "Bad address.";
+		break;
+
+	case WSAEWOULDBLOCK:
+		Message = "Resource temporarily unavailable.";
+		break;
+
+	case WSAEINPROGRESS:
+		Message = "Operation now in progress.";
+		break;
+
+	case WSAEALREADY:
+		Message = "Operation already in progress.";
+		break;
+
+	case WSAEAFNOSUPPORT:
+		Message = "Address family not supported by protocol family.";
+		break;
+
+	case WSAEADDRINUSE:
+		Message = "Address already in use.";
+		break;
+
+	case WSAEADDRNOTAVAIL:
+		Message = "Cannot assign requested address.";
+		break;
+
+	case WSAEISCONN:
+		Message = "Socket is already connected.";	// Added on AUG.10, 2023
+		break;
+
+	case WSAEINVAL:
+		Message = "Invalid argument.";	// Added on AUG.10, 2023
+		break;
+
+	default:
+		Message = "";
+		break;
+	}
+	return Message;
+}
+#endif
+
 // Connection with timeout (Win32 version)
 int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool *cancel_flag)
 {
@@ -13888,8 +13783,7 @@ int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool
 	WSAEVENT hEvent;
 	UINT zero = 0;
 	UINT tmp = 0;
-	UINT ret_size = 0;
-	bool is_nt = false;
+	DWORD ret_size = 0;
 	// Validate arguments
 	if (s == INVALID_SOCKET || addr == NULL)
 	{
@@ -13899,8 +13793,6 @@ int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool
 	{
 		timeout = TIMEOUT_TCP_PORT_CHECK;
 	}
-
-	is_nt = OS_IS_WINDOWS_NT(GetOsInfo()->OsType);
 
 	// Create an event
 	hEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
@@ -13926,7 +13818,7 @@ int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool
 			int err = WSAGetLastError();
 			//Debug("err=%u\n", err);
 			//Debug("cancel_flag=%u\n", *cancel_flag);
-			if (timeouted && ((err == WSAEALREADY) || (err == WSAEWOULDBLOCK && !is_nt)))
+			if (timeouted && err == WSAEALREADY)
 			{
 				// Time-out
 				ok = false;
@@ -13938,12 +13830,12 @@ int connect_timeout(SOCKET s, struct sockaddr *addr, int size, int timeout, bool
 				ok = false;
 				break;
 			}
-			if (err == WSAEISCONN || (err == WSAEINVAL && is_nt))
+			if (err == WSAEISCONN || err == WSAEINVAL)
 			{
 				ok = true;
 				break;
 			}
-			if (((start_time + (UINT64)timeout) <= Tick64()) || (err != WSAEWOULDBLOCK && err != WSAEALREADY && (is_nt || err != WSAEINVAL)))
+			if (((start_time + (UINT64)timeout) <= Tick64()) || (err != WSAEWOULDBLOCK && err != WSAEALREADY))
 			{
 				// Failure (timeout)
 				break;
@@ -14013,8 +13905,71 @@ void SetSockHighPriority(SOCK *s, bool flag)
 	SetSockTos(s, (flag ? 16 : 0));
 }
 
+// Bind the socket to IPv4 or IPV6 address
+int bind_sock(SOCKET sock, IP *ip, UINT port)
+{
+	//char tmp[MAX_HOST_NAME_LEN + 1];
+	//memset(tmp, 0, sizeof(tmp));
+	//IPToStr(tmp, sizeof(tmp), ip);
+	//Debug("bind_sock(): Binding... IP address %s:%d\n", tmp, port);
+
+	if (IsIP4(ip))
+	{
+		// Declare variables
+		struct sockaddr_in sockaddr_in;
+
+		Zero(&sockaddr_in, sizeof(sockaddr_in));
+
+		// Set up the sockaddr structure
+		sockaddr_in.sin_family = AF_INET;
+		IPToInAddr(&sockaddr_in.sin_addr, ip);
+		sockaddr_in.sin_port = htons((USHORT)port);
+		//inet_pton(AF_INET, tmp, &addr_in.sin_addr.s_addr);
+
+		UINT true_flag = 1;
+		// This only have enabled for UNIX system since there is a bug
+		// in the implementation of REUSEADDR in Windows OS
+		(void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char*)&true_flag, sizeof(true_flag));
+
+		// Bind the socket using the information in the sockaddr structure
+		return (bind(sock, (struct sockaddr *)&sockaddr_in, sizeof(sockaddr_in)));
+	}
+	else
+	{
+		// Declare variables
+		struct sockaddr_in6 sockaddr_in;
+
+		Zero(&sockaddr_in, sizeof(sockaddr_in));
+
+		// Set up the sockaddr structure
+		sockaddr_in.sin6_family = AF_INET6;
+		IPToInAddr6(&sockaddr_in.sin6_addr, ip);
+		sockaddr_in.sin6_scope_id = ip->ipv6_scope_id;
+		sockaddr_in.sin6_port = htons((USHORT)port);
+		//inet_pton(AF_INET6, tmp, &sockaddr_in.sin6_addr.s6_bytes);
+
+		UINT true_flag = 1;
+#ifdef	OS_UNIX
+		// It is necessary to set the IPv6 Only flag on a UNIX system
+		(void)setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &true_flag, sizeof(true_flag));
+#endif	// OS_UNIX
+		// This only have enabled for UNIX system since there is a bug
+		// in the implementation of REUSEADDR in Windows OS
+		(void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (char*)&true_flag, sizeof(true_flag));
+
+		// Bind the socket using the information in the sockaddr structure
+		return (bind(sock, (struct sockaddr *)&sockaddr_in, sizeof(sockaddr_in)));
+	}
+}
+
 // Connect to the IPv4 host using a socket
-SOCKET ConnectTimeoutIPv4(IP *ip, UINT port, UINT timeout, bool *cancel_flag)
+SOCKET ConnectTimeoutIPv4(IP* ip, UINT port, UINT timeout, bool* cancel_flag)
+{
+	return BindConnectTimeoutIPv4(BIND_LOCALIP_NULL, BIND_LOCALPORT_NULL, ip, port, timeout, cancel_flag);
+}
+
+// Connect to the IPv4 host using a socket
+SOCKET BindConnectTimeoutIPv4(IP* localIP, UINT localport, IP* ip, UINT port, UINT timeout, bool* cancel_flag)
 {
 	SOCKET s;
 	struct sockaddr_in sockaddr4;
@@ -14031,6 +13986,38 @@ SOCKET ConnectTimeoutIPv4(IP *ip, UINT port, UINT timeout, bool *cancel_flag)
 
 	// Socket creation
 	s = socket(AF_INET, SOCK_STREAM, 0);
+
+	// Top of Bind outgoing connection
+	if (s != INVALID_SOCKET) {
+		int ier;
+		IP tmpIP;
+		IP *tmpIP2;
+
+		if (localIP == BIND_LOCALIP_NULL) {
+			StrToIP(&tmpIP, "0.0.0.0");	// A NULL address for the argument "localIP" is treated as if "0.0.0.0" in IPV4 was specified.
+			tmpIP2 = &tmpIP;
+		}
+		else {
+			tmpIP2 = localIP;
+		}
+
+		if ((IsZeroIP(tmpIP2) == false) || (localport != 0)) {
+
+			// Bind the socket
+			if (bind_sock(s, tmpIP2, localport) != 0) {
+#ifdef	OS_WIN32
+				ier = WSAGetLastError();
+				Debug("IPv4 bind() failed with error: %d %s\n", ier, PrintError(ier));
+#else
+				Debug("IPv4 bind() failed with error: %d %s\n", errno, strerror(errno));
+#endif
+				closesocket(s);
+				s = INVALID_SOCKET;
+			}
+		}
+	}
+	// Bottom of Bind outgoing connection
+
 	if (s != INVALID_SOCKET)
 	{
 		// Connection
@@ -14203,20 +14190,7 @@ void ConnectThreadForTcp(THREAD *thread, void *param)
 		Unlock(p->CancelLock);
 
 		// Start the SSL communication
-		ssl_ret = StartSSLEx(sock, NULL, NULL, 0, p->Hostname);
-
-		if (ssl_ret)
-		{
-			// Identify whether the HTTPS server to be connected is a SoftEther VPN
-			SetTimeout(sock, (10 * 1000));
-			ssl_ret = DetectIsServerSoftEtherVPN(sock);
-			SetTimeout(sock, INFINITE);
-
-			if (ssl_ret == false)
-			{
-				Debug("DetectIsServerSoftEtherVPN Error.\n");
-			}
-		}
+		ssl_ret = StartSSLEx3(sock, NULL, NULL, NULL, 0, p->Hostname, p->SslOption, p->SslErr);
 
 		Lock(p->CancelLock);
 		{
@@ -14305,165 +14279,88 @@ void ConnectThreadForRUDP(THREAD *thread, void *param)
 	Set(p->FinishEvent);
 }
 
-// TCP connection
-SOCK *Connect(char *hostname, UINT port)
+// IPv4 connection thread (multiple protocols, multiple addresses)
+void ConnectThreadForIPv4(THREAD* thread, void* param)
 {
-	return ConnectEx(hostname, port, 0);
+	CONNECT_SERIAL_PARAM* p = (CONNECT_SERIAL_PARAM*)param;
+	if (thread == NULL || p == NULL)
+	{
+		return;
+	}
+	p->LocalIP = BIND_LOCALIP_NULL;
+	p->LocalPort = BIND_LOCALPORT_NULL;
+	return  BindConnectThreadForIPv4(thread, param);
 }
-SOCK *ConnectEx(char *hostname, UINT port, UINT timeout)
+
+// IPv4 connection thread (multiple protocols, multiple addresses)
+//void ConnectThreadForIPv4(THREAD* thread, void* param)
+void BindConnectThreadForIPv4(THREAD *thread, void *param)
 {
-	return ConnectEx2(hostname, port, timeout, NULL);
-}
-SOCK *ConnectEx2(char *hostname, UINT port, UINT timeout, bool *cancel_flag)
-{
-	return ConnectEx3(hostname, port, timeout, cancel_flag, NULL, NULL, false, true);
-}
-SOCK *ConnectEx3(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname)
-{
-	return ConnectEx4(hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, NULL);
-}
-SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, IP *ret_ip)
-{
-	SOCK *sock;
-	SOCKET s;
-	struct linger ling;
-	IP ip4;
-	IP ip6;
-	bool true_flag = true;
-	bool false_flag = false;
-	char tmp[MAX_SIZE];
+	SOCKET s = INVALID_SOCKET;
 	IP current_ip;
-	bool is_ipv6 = false;
-	bool dummy = false;
-	bool use_natt = false;
-	char hostname_original[MAX_SIZE];
-	char hint_str[MAX_SIZE];
-	bool force_use_natt = false;
-	UINT dummy_int = 0;
-	IP dummy_ret_ip;
-	// Validate arguments
-	if (hostname == NULL || port == 0 || port >= 65536 || IsEmptyStr(hostname))
+	UINT i;
+	CONNECT_SERIAL_PARAM *p = (CONNECT_SERIAL_PARAM *)param;
+	if (thread == NULL || p == NULL)
 	{
-		return NULL;
-	}
-	if (timeout == 0)
-	{
-		timeout = TIMEOUT_TCP_PORT_CHECK;
-	}
-	if (cancel_flag == NULL)
-	{
-		cancel_flag = &dummy;
-	}
-	if (nat_t_error_code == NULL)
-	{
-		nat_t_error_code = &dummy_int;
+		return;
 	}
 
-	Zero(&dummy_ret_ip, sizeof(IP));
-	if (ret_ip == NULL)
+	// Delay before start
+	if (p->Delay >= 1)
 	{
-		ret_ip = &dummy_ret_ip;
-	}
-
-	Zero(hint_str, sizeof(hint_str));
-	StrCpy(hostname_original, sizeof(hostname_original), hostname);
-
-	use_natt = (IsEmptyStr(nat_t_svc_name) ? false : true);
-
-	if (use_natt)
-	{
-		// In case of using NAT-T, split host name if the '/' is included in the host name
-		UINT i = SearchStrEx(hostname, "/", 0, false);
-
-		if (i == INFINITE)
-		{
-			// Not included
-			StrCpy(hostname_original, sizeof(hostname_original), hostname);
-		}
-		else
-		{
-			// Included
-			StrCpy(hostname_original, sizeof(hostname_original), hostname);
-			hostname_original[i] = 0;
-
-			// Force to use the NAT-T
-			force_use_natt = true;
-
-			// Copy the hint string
-			StrCpy(hint_str, sizeof(hint_str), hostname + i + 1);
-
-			if (StrCmpi(hint_str, "tcp") == 0 || StrCmpi(hint_str, "disable") == 0
-			        || StrCmpi(hint_str, "disabled") == 0
-			        || StrCmpi(hint_str, "no") == 0 || StrCmpi(hint_str, "none") == 0)
-			{
-				// Force not to use the NAT-T
-				force_use_natt = false;
-				use_natt = false;
-			}
-		}
-	}
-	else
-	{
-		StrCpy(hostname_original, sizeof(hostname_original), hostname);
+		WaitEx(NULL, p->Delay, p->NoDelayFlag);
 	}
 
 	Zero(&current_ip, sizeof(current_ip));
 
-	Zero(&ip4, sizeof(ip4));
-	Zero(&ip6, sizeof(ip6));
-
-	if (IsZeroIp(ret_ip) == false)
+	for (i = 0; i < LIST_NUM(p->IpList); ++i)
 	{
-		// Skip name resolution
-		if (IsIP6(ret_ip))
+		IP *ip = LIST_DATA(p->IpList, i);
+
+		if (IsZeroIp(ip))
 		{
-			Copy(&ip6, ret_ip, sizeof(IP));
-		}
-		else
-		{
-			Copy(&ip4, ret_ip, sizeof(IP));
+			continue;
 		}
 
-		//Debug("Using cached IP address: %s = %r\n", hostname_original, ret_ip);
-	}
-	else
-	{
-		// Forward resolution
-		if (GetIP46Ex(&ip4, &ip6, hostname_original, 0, cancel_flag) == false)
+		// Delay before retry
+		if (i > 0 && p->RetryDelay >= 1)
 		{
-			return NULL;
+			WaitEx(NULL, p->RetryDelay, p->CancelFlag);
 		}
-	}
 
-	if (IsZeroIp(&ip4) == false && IsIPLocalHostOrMySelf(&ip4))
-	{
-		// NAT-T isn't used in the case of connection to localhost
-		force_use_natt = false;
-		use_natt = false;
-	}
+		if (*p->CancelFlag)
+		{
+			// Cancel by the user
+			break;
+		}
 
-	s = INVALID_SOCKET;
+		bool use_natt = p->Use_NatT;
+		bool force_use_natt = p->Force_NatT;
 
-	// Attempt to connect with IPv4
-	if (IsZeroIp(&ip4) == false)
-	{
+		if (IsIPLocalHostOrMySelf(ip))
+		{
+			// NAT-T isn't used in the case of connection to localhost
+			force_use_natt = false;
+			use_natt = false;
+		}
+
 		if (use_natt == false)
 		{
 			// Normal connection without using NAT-T
-			s = ConnectTimeoutIPv4(&ip4, port, timeout, cancel_flag);
+//			s = ConnectTimeoutIPv4(ip, p->Port, p->Timeout, p->CancelFlag);
+			s = BindConnectTimeoutIPv4(p->LocalIP, p->LocalPort, ip, p->Port, p->Timeout, p->CancelFlag);
 
 			if (s != INVALID_SOCKET)
 			{
-				Copy(&current_ip, &ip4, sizeof(IP));
+				Copy(&current_ip, ip, sizeof(IP));
 
-				Copy(ret_ip, &ip4, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 			}
 		}
 		else if (force_use_natt)
 		{
 			// The connection by forcing the use of NAT-T (not to connection with normal TCP)
-			SOCK *nat_t_sock = NewRUDPClientNatT(nat_t_svc_name, &ip4, nat_t_error_code, timeout, cancel_flag,
-			                                     hint_str, hostname);
+			SOCK *nat_t_sock = NewRUDPClientNatT(p->NatT_SvcName, ip, p->NatT_ErrorCode, p->Timeout, p->CancelFlag,	p->HintStr, p->Hostname);
 
 			if (nat_t_sock != NULL)
 			{
@@ -14471,9 +14368,10 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				AddProtocolDetailsStr(nat_t_sock->ProtocolDetails, sizeof(nat_t_sock->ProtocolDetails), "RUDP");
 			}
 
-			Copy(ret_ip, &ip4, sizeof(IP));
+			Copy(p->Ret_Ip, ip, sizeof(IP));
 
-			return nat_t_sock;
+			p->Sock = nat_t_sock;
+			break;
 		}
 		else
 		{
@@ -14495,47 +14393,49 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 			Zero(&p4, sizeof(p4));
 
 			// p1: TCP
-			StrCpy(p1.Hostname, sizeof(p1.Hostname), hostname_original);
-			Copy(&p1.Ip, &ip4, sizeof(IP));
-			p1.Port = port;
-			p1.Timeout = timeout;
+			StrCpy(p1.Hostname, sizeof(p1.Hostname), p->Hostname);
+			Copy(&p1.Ip, ip, sizeof(IP));
+			p1.Port = p->Port;
+			p1.Timeout = p->Timeout;
 			p1.CancelFlag = &cancel_flag2;
 			p1.FinishEvent = finish_event;
-			p1.Tcp_TryStartSsl = try_start_ssl;
+			p1.Tcp_TryStartSsl = p->Tcp_TryStartSsl;
+			p1.SslOption = p->SslOption;
+			p1.SslErr = p->SslErr;
 			p1.CancelLock = NewLock();
 
 			// p2: NAT-T
-			StrCpy(p2.Hostname, sizeof(p2.Hostname), hostname_original);
-			Copy(&p2.Ip, &ip4, sizeof(IP));
-			p2.Port = port;
-			p2.Timeout = timeout;
+			StrCpy(p2.Hostname, sizeof(p2.Hostname), p->Hostname);
+			Copy(&p2.Ip, ip, sizeof(IP));
+			p2.Port = p->Port;
+			p2.Timeout = p->Timeout;
 			p2.CancelFlag = &cancel_flag2;
 			p2.FinishEvent = finish_event;
 
-			StrCpy(p2.HintStr, sizeof(p2.HintStr), hint_str);
-			StrCpy(p2.TargetHostname, sizeof(p2.TargetHostname), hostname);
-			StrCpy(p2.SvcName, sizeof(p2.SvcName), nat_t_svc_name);
+			StrCpy(p2.HintStr, sizeof(p2.HintStr), p->HintStr);
+			StrCpy(p2.TargetHostname, sizeof(p2.TargetHostname), p->Hostname);
+			StrCpy(p2.SvcName, sizeof(p2.SvcName), p->NatT_SvcName);
 			p2.Delay = 30;		// Delay by 30ms
 
 			// p3: over ICMP
-			StrCpy(p3.Hostname, sizeof(p3.Hostname), hostname_original);
-			Copy(&p3.Ip, &ip4, sizeof(IP));
-			p3.Port = port;
-			p3.Timeout = timeout;
+			StrCpy(p3.Hostname, sizeof(p3.Hostname), p->Hostname);
+			Copy(&p3.Ip, ip, sizeof(IP));
+			p3.Port = p->Port;
+			p3.Timeout = p->Timeout;
 			p3.CancelFlag = &cancel_flag2;
 			p3.FinishEvent = finish_event;
-			StrCpy(p3.SvcName, sizeof(p3.SvcName), nat_t_svc_name);
+			StrCpy(p3.SvcName, sizeof(p3.SvcName), p->NatT_SvcName);
 			p3.RUdpProtocol = RUDP_PROTOCOL_ICMP;
 			p3.Delay = 200;		// Delay by 200ms
 
 			// p4: over DNS
-			StrCpy(p4.Hostname, sizeof(p4.Hostname), hostname_original);
-			Copy(&p4.Ip, &ip4, sizeof(IP));
-			p4.Port = port;
-			p4.Timeout = timeout;
+			StrCpy(p4.Hostname, sizeof(p4.Hostname), p->Hostname);
+			Copy(&p4.Ip, ip, sizeof(IP));
+			p4.Port = p->Port;
+			p4.Timeout = p->Timeout;
 			p4.CancelFlag = &cancel_flag2;
 			p4.FinishEvent = finish_event;
-			StrCpy(p4.SvcName, sizeof(p4.SvcName), nat_t_svc_name);
+			StrCpy(p4.SvcName, sizeof(p4.SvcName), p->NatT_SvcName);
 			p4.RUdpProtocol = RUDP_PROTOCOL_DNS;
 			p4.Delay = 100;		// Delay by 100ms
 
@@ -14548,7 +14448,7 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 			{
 				UINT64 now = Tick64();
 
-				if (*cancel_flag)
+				if (*p->CancelFlag)
 				{
 					// Cancel by the user
 					break;
@@ -14646,7 +14546,7 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 
 			DeleteLock(p1.CancelLock);
 
-			if (*cancel_flag)
+			if (*p->CancelFlag)
 			{
 				// Abandon all the results because the user canceled
 				Disconnect(p1.Result_Nat_T_Sock);
@@ -14658,7 +14558,7 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				Disconnect(p4.Result_Nat_T_Sock);
 				ReleaseSock(p4.Result_Nat_T_Sock);
 
-				return NULL;
+				break;
 			}
 
 			if (p1.Ok)
@@ -14674,15 +14574,16 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				Disconnect(p4.Result_Nat_T_Sock);
 				ReleaseSock(p4.Result_Nat_T_Sock);
 
-				if (GetHostName(hostname, sizeof(hostname), &ip4))
+				if (GetHostName(hostname, sizeof(hostname), ip))
 				{
 					Free(p1.Result_Tcp_Sock->RemoteHostname);
 					p1.Result_Tcp_Sock->RemoteHostname = CopyStr(hostname);
 				}
 
-				Copy(ret_ip, &ip4, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 
-				return p1.Result_Tcp_Sock;
+				p->Sock = p1.Result_Tcp_Sock;
+				break;
 			}
 			else if (p2.Ok)
 			{
@@ -14696,9 +14597,10 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				StrCpy(p2.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p2.Result_Nat_T_Sock->UnderlayProtocol), SOCK_UNDERLAY_NAT_T);
 				AddProtocolDetailsStr(p2.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p2.Result_Nat_T_Sock->UnderlayProtocol), "RUDP/UDP");
 
-				Copy(ret_ip, &ip4, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 
-				return p2.Result_Nat_T_Sock;
+				p->Sock = p2.Result_Nat_T_Sock;
+				break;
 			}
 			else if (p4.Ok)
 			{
@@ -14710,9 +14612,10 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				StrCpy(p4.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p4.Result_Nat_T_Sock->UnderlayProtocol), SOCK_UNDERLAY_DNS);
 				AddProtocolDetailsStr(p4.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p4.Result_Nat_T_Sock->UnderlayProtocol), "RUDP/DNS");
 
-				Copy(ret_ip, &ip4, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 
-				return p4.Result_Nat_T_Sock;
+				p->Sock = p4.Result_Nat_T_Sock;
+				break;
 			}
 			else if (p3.Ok)
 			{
@@ -14720,21 +14623,87 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 				StrCpy(p3.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p3.Result_Nat_T_Sock->UnderlayProtocol), SOCK_UNDERLAY_ICMP);
 				AddProtocolDetailsStr(p3.Result_Nat_T_Sock->UnderlayProtocol, sizeof(p3.Result_Nat_T_Sock->UnderlayProtocol), "RUDP/ICMP");
 
-				Copy(ret_ip, &ip4, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 
-				return p3.Result_Nat_T_Sock;
+				p->Sock = p3.Result_Nat_T_Sock;
+				break;
 			}
 			else
 			{
 				// Continue the process if all trials failed
-				*nat_t_error_code = p2.NatT_ErrorCode;
+				*p->NatT_ErrorCode = p2.NatT_ErrorCode;
 			}
+		}
+
+		if (s != INVALID_SOCKET)
+		{
+			p->Sock = CreateTCPSock(s, false, &current_ip, p->No_Get_Hostname, p->Hostname);
+			break;
 		}
 	}
 
-	// Attempt to connect with IPv6
-	if (s == INVALID_SOCKET && IsZeroIp(&ip6) == false)
+	p->Ok = (p->Sock == NULL ? false : true);
+	p->FinishedTick = Tick64();
+	p->Finished = true;
+
+	Set(p->FinishEvent);
+}
+
+// IPv6 connection thread (multiple addresses)
+void ConnectThreadForIPv6(THREAD* thread, void* param)
+{
+	CONNECT_SERIAL_PARAM* p = (CONNECT_SERIAL_PARAM*)param;
+	if (thread == NULL || p == NULL)
 	{
+		return;
+	}
+	p->LocalIP = BIND_LOCALIP_NULL;
+	p->LocalPort = BIND_LOCALPORT_NULL;
+	return  BindConnectThreadForIPv6(thread, param);
+}
+
+// IPv6 connection thread (multiple addresses)
+//void ConnectThreadForIPv6(THREAD *thread, void *param)
+void BindConnectThreadForIPv6(THREAD* thread, void* param)
+{
+	SOCKET s = INVALID_SOCKET;
+	IP current_ip;
+	UINT i;
+	CONNECT_SERIAL_PARAM *p = (CONNECT_SERIAL_PARAM *)param;
+	if (thread == NULL || p == NULL)
+	{
+		return;
+	}
+
+	// Delay before start
+	if (p->Delay >= 1)
+	{
+		WaitEx(NULL, p->Delay, p->NoDelayFlag);
+	}
+
+	Zero(&current_ip, sizeof(current_ip));
+
+	for (i = 0; i < LIST_NUM(p->IpList); ++i)
+	{
+		IP *ip = LIST_DATA(p->IpList, i);
+
+		if (IsZeroIp(ip))
+		{
+			continue;
+		}
+
+		// Delay before retry
+		if (i > 0 && p->RetryDelay >= 1)
+		{
+			WaitEx(NULL, p->RetryDelay, p->CancelFlag);
+		}
+
+		if (*p->CancelFlag)
+		{
+			// Cancel by the user
+			break;
+		}
+
 		struct sockaddr_in6 sockaddr6;
 		struct in6_addr addr6;
 
@@ -14742,18 +14711,50 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 		Zero(&addr6, sizeof(addr6));
 
 		// Generation of the sockaddr_in6
-		IPToInAddr6(&addr6, &ip6);
-		sockaddr6.sin6_port = htons((USHORT)port);
+		IPToInAddr6(&addr6, ip);
+		sockaddr6.sin6_port = htons((USHORT)p->Port);
 		sockaddr6.sin6_family = AF_INET6;
-		sockaddr6.sin6_scope_id = ip6.ipv6_scope_id;
+		sockaddr6.sin6_scope_id = ip->ipv6_scope_id;
 		Copy(&sockaddr6.sin6_addr, &addr6, sizeof(addr6));
 
 		// Socket creation
 		s = socket(AF_INET6, SOCK_STREAM, 0);
+
+		// Top of Bind outgoing connection
+		if (s != INVALID_SOCKET){
+			int ier;
+			IP tmpIP;
+			IP *tmpIP2;
+
+			if (p->LocalIP == BIND_LOCALIP_NULL) {
+				StrToIP(&tmpIP, "0::0");	// A NULL address for the argument "p->LocalIP" is treated as if "0::0" in IPV6 was specified.
+				tmpIP2 = &tmpIP;
+			}
+			else {
+				tmpIP2 = p->LocalIP;
+			}
+
+			if ((IsZeroIP(tmpIP2) == false) || (p->LocalPort != 0)){
+
+				// Bind the socket
+				if (bind_sock(s, tmpIP2, p->LocalPort) != 0) {
+#ifdef	OS_WIN32
+					ier = WSAGetLastError();
+					Debug("IPv6 bind() failed with error: %d %s\n", ier, PrintError(ier));
+#else
+					Debug("IPv6 bind() failed with error: %d %s\n", errno, strerror(errno));
+#endif
+					closesocket(s);
+					s = INVALID_SOCKET;
+				}
+			}
+		}
+		// Bottom of Bind outgoing connection
+
 		if (s != INVALID_SOCKET)
 		{
 			// Connection
-			if (connect_timeout(s, (struct sockaddr *)&sockaddr6, sizeof(struct sockaddr_in6), timeout, cancel_flag) != 0)
+			if (connect_timeout(s, (struct sockaddr *)&sockaddr6, sizeof(struct sockaddr_in6), p->Timeout, p->CancelFlag) != 0)
 			{
 				// Connection failure
 				closesocket(s);
@@ -14761,18 +14762,35 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 			}
 			else
 			{
-				Copy(&current_ip, &ip6, sizeof(IP));
+				Copy(&current_ip, ip, sizeof(IP));
 
-				is_ipv6 = true;
-
-				Copy(ret_ip, &ip6, sizeof(IP));
+				Copy(p->Ret_Ip, ip, sizeof(IP));
 			}
+		}
+
+		if (s != INVALID_SOCKET)
+		{
+			p->Sock = CreateTCPSock(s, true, &current_ip, p->No_Get_Hostname, p->Hostname);
+			break;
 		}
 	}
 
+	p->Ok = (p->Sock == NULL ? false : true);
+	p->FinishedTick = Tick64();
+	p->Finished = true;
+
+	Set(p->FinishEvent);
+}
+
+// Creating a TCP SOCK from a SOCKET
+SOCK *CreateTCPSock(SOCKET s, bool is_ipv6, IP *current_ip, bool no_get_hostname, char *hostname_original)
+{
+	struct linger ling;
+	char tmp[MAX_SIZE];
+	SOCK *sock;
+
 	if (s == INVALID_SOCKET)
 	{
-		// Connection fails on both of IPv4, IPv6
 		return NULL;
 	}
 
@@ -14786,7 +14804,7 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 	AddProtocolDetailsStr(sock->ProtocolDetails, sizeof(sock->ProtocolDetails), is_ipv6 ? "IPv6" : "IPv4");
 
 	// Host name resolution
-	if (no_get_hostname || (GetHostName(tmp, sizeof(tmp), &current_ip) == false))
+	if (no_get_hostname || (GetHostName(tmp, sizeof(tmp), current_ip) == false))
 	{
 		StrCpy(tmp, sizeof(tmp), hostname_original);
 	}
@@ -14798,16 +14816,19 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 //	Debug("new socket: %u\n", s);
 
 	Zero(&ling, sizeof(ling));
+
+	UINT true_flag = 1;
 	// Forced disconnection flag
 #ifdef	SO_DONTLINGER
-	(void)setsockopt(sock->socket, SOL_SOCKET, SO_DONTLINGER, (char *)&true_flag, sizeof(bool));
+	(void)setsockopt(sock->socket, SOL_SOCKET, SO_DONTLINGER, (char *)&true_flag, sizeof(true_flag));
 #else	// SO_DONTLINGER
-	(void)setsockopt(sock->socket, SOL_SOCKET, SO_LINGER, (char *)&false_flag, sizeof(bool));
+	UINT false_flag = 0;
+	(void)setsockopt(sock->socket, SOL_SOCKET, SO_LINGER, (char *)&false_flag, sizeof(false_flag));
 #endif	// SO_DONTLINGER
-//	setsockopt(sock->socket, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(bool));
+//	setsockopt(sock->socket, SOL_SOCKET, SO_REUSEADDR, (char *)&true_flag, sizeof(true_flag));
 
 	// Configuring TCP options
-	(void)setsockopt(sock->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(bool));
+	(void)setsockopt(sock->socket, IPPROTO_TCP, TCP_NODELAY, (char *)&true_flag, sizeof(true_flag));
 
 	// Initialization of the time-out value
 	SetTimeout(sock, TIMEOUT_INFINITE);
@@ -14831,6 +14852,271 @@ SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, cha
 	sock->IPv6 = is_ipv6;
 
 	return sock;
+}
+
+// TCP connection
+SOCK *Connect(char *hostname, UINT port)
+{
+	return ConnectEx(hostname, port, 0);
+}
+SOCK *ConnectEx(char *hostname, UINT port, UINT timeout)
+{
+	return ConnectEx2(hostname, port, timeout, NULL);
+}
+SOCK *ConnectEx2(char *hostname, UINT port, UINT timeout, bool *cancel_flag)
+{
+	return ConnectEx3(hostname, port, timeout, cancel_flag, NULL, NULL, false, true);
+}
+SOCK *ConnectEx3(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname)
+{
+	return ConnectEx4(hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, NULL);
+}
+SOCK *ConnectEx4(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, IP *ret_ip)
+{
+	return ConnectEx5(hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, NULL, NULL, NULL, ret_ip);
+}
+SOCK *ConnectEx5(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, SSL_VERIFY_OPTION *ssl_option, UINT *ssl_err, char *hint_str, IP *ret_ip)
+{
+	return BindConnectEx5(BIND_LOCALIP_NULL, BIND_LOCALPORT_NULL, hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, ssl_option, ssl_err, hint_str, ret_ip);
+}
+
+//SOCK* ConnectEx4(char* hostname, UINT port, UINT timeout, bool* cancel_flag, char* nat_t_svc_name, UINT* nat_t_error_code, bool try_start_ssl, bool no_get_hostname, IP* ret_ip)
+SOCK *BindConnectEx4(IP *localIP, UINT localport, char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, IP *ret_ip)
+{
+//	return ConnectEx5(hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, NULL, NULL, NULL, ret_ip);
+	return BindConnectEx5(localIP, localport, hostname, port, timeout, cancel_flag, nat_t_svc_name, nat_t_error_code, try_start_ssl, no_get_hostname, NULL, NULL, NULL, ret_ip);
+}
+//SOCK *ConnectEx5(char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, SSL_VERIFY_OPTION *ssl_option, UINT *ssl_err, char *hint_str, IP *ret_ip)
+SOCK *BindConnectEx5(IP *localIP, UINT localport, char *hostname, UINT port, UINT timeout, bool *cancel_flag, char *nat_t_svc_name, UINT *nat_t_error_code, bool try_start_ssl, bool no_get_hostname, SSL_VERIFY_OPTION *ssl_option, UINT *ssl_err, char *hint_str, IP *ret_ip)
+{
+	bool dummy = false;
+	bool use_natt = false;
+	bool force_use_natt = false;
+	UINT dummy_int = 0;
+	IP dummy_ret_ip;
+	// Validate arguments
+	if (hostname == NULL || port == 0 || port >= 65536 || IsEmptyStr(hostname))
+	{
+		return NULL;
+	}
+	if (timeout == 0)
+	{
+		timeout = TIMEOUT_TCP_PORT_CHECK;
+	}
+	if (cancel_flag == NULL)
+	{
+		cancel_flag = &dummy;
+	}
+	if (nat_t_error_code == NULL)
+	{
+		nat_t_error_code = &dummy_int;
+	}
+
+	Zero(&dummy_ret_ip, sizeof(IP));
+	if (ret_ip == NULL)
+	{
+		ret_ip = &dummy_ret_ip;
+	}
+
+	use_natt = (IsEmptyStr(nat_t_svc_name) ? false : true);
+
+	if (use_natt)
+	{
+		if (IsEmptyStr(hint_str) == false)
+		{
+			// Force to use the NAT-T
+			force_use_natt = true;
+
+			if (StrCmpi(hint_str, "tcp") == 0 || StrCmpi(hint_str, "disable") == 0
+			        || StrCmpi(hint_str, "disabled") == 0
+			        || StrCmpi(hint_str, "no") == 0 || StrCmpi(hint_str, "none") == 0)
+			{
+				// Force not to use the NAT-T
+				force_use_natt = false;
+				use_natt = false;
+			}
+		}
+	}
+
+	LIST *iplist_v6 = NULL;
+	LIST *iplist_v4 = NULL;
+
+	if (IsZeroIp(ret_ip) == false)
+	{
+		// Skip name resolution
+		if (IsIP6(ret_ip))
+		{
+			iplist_v6 = NewListFast(NULL);
+			AddHostIPAddressToList(iplist_v6, ret_ip);
+		}
+		else
+		{
+			iplist_v4 = NewListFast(NULL);
+			AddHostIPAddressToList(iplist_v4, ret_ip);
+		}
+
+		//Debug("Using cached IP address: %s = %r\n", hostname_original, ret_ip);
+	}
+	else
+	{
+		// Forward resolution
+		if (DnsResolveEx(&iplist_v6, &iplist_v4, hostname, 0, cancel_flag) == false)
+		{
+			return NULL;
+		}
+	}
+
+	CONNECT_SERIAL_PARAM p4, p6;
+	EVENT *finish_event;
+	THREAD *t4 = NULL;
+	THREAD *t6 = NULL;
+	bool cancel_flag2 = false;
+	bool no_delay_flag = false;
+	IP ret_ip4, ret_ip6;
+
+	finish_event = NewEvent();
+
+	Zero(&p4, sizeof(p4));
+	Zero(&p6, sizeof(p6));
+
+	// IPv6 connection thread
+	if (LIST_NUM(iplist_v6) > 0)
+	{
+		p6.IpList = iplist_v6;
+
+		if (localIP == BIND_LOCALIP_NULL) {
+			p6.LocalIP = BIND_LOCALIP_NULL;	// Make the NULL address passing through
+		}
+		else {
+			CopyIP(&p6.LocalIP_Cache, localIP);
+			p6.LocalIP = &p6.LocalIP_Cache;
+		}
+		p6.LocalPort = localport;
+
+		p6.Port = port;
+		p6.Timeout = timeout;
+		StrCpy(p6.Hostname, sizeof(p6.Hostname), hostname);
+		p6.No_Get_Hostname = no_get_hostname;
+		p6.CancelFlag = &cancel_flag2;
+		p6.NoDelayFlag = &no_delay_flag;
+		p6.FinishEvent = finish_event;
+		p6.Tcp_TryStartSsl = try_start_ssl;
+		p6.SslOption = ssl_option;
+		p6.SslErr = ssl_err;
+		p6.Ret_Ip = &ret_ip6;
+		p6.RetryDelay = 250;
+		p6.Delay = 0;
+//		t6 = NewThread(ConnectThreadForIPv6, &p6);
+		t6 = NewThread(BindConnectThreadForIPv6, &p6);	// For binding a socket
+	}
+
+	// IPv4 connection thread
+	if (LIST_NUM(iplist_v4) > 0)
+	{
+		p4.IpList = iplist_v4;
+
+		if (localIP == BIND_LOCALIP_NULL) {
+			p4.LocalIP = BIND_LOCALIP_NULL;	// Make the NULL address passing through
+		}
+		else {
+			CopyIP(&p4.LocalIP_Cache, localIP);
+			p4.LocalIP = &p4.LocalIP_Cache;
+		}
+		p4.LocalPort = localport;
+
+		p4.Port = port;
+		p4.Timeout = timeout;
+		StrCpy(p4.Hostname, sizeof(p4.Hostname), hostname);
+		StrCpy(p4.HintStr, sizeof(p4.HintStr), hint_str);
+		p4.No_Get_Hostname = no_get_hostname;
+		p4.CancelFlag = &cancel_flag2;
+		p4.NoDelayFlag = &no_delay_flag;
+		p4.NatT_ErrorCode = nat_t_error_code;
+		StrCpy(p4.NatT_SvcName, sizeof(p4.NatT_SvcName), nat_t_svc_name);
+		p4.FinishEvent = finish_event;
+		p4.Tcp_TryStartSsl = try_start_ssl;
+		p4.SslOption = ssl_option;
+		p4.SslErr = ssl_err;
+		p4.Use_NatT = use_natt;
+		p4.Force_NatT = force_use_natt;
+		p4.Ret_Ip = &ret_ip4;
+		p4.RetryDelay = 250;
+		p4.Delay = 250;		// Delay by 250ms to prioritize IPv6 (RFC 6555 recommends 150-250ms, Chrome uses 300ms)
+//		t4 = NewThread(ConnectThreadForIPv4, &p4);
+		t4 = NewThread(BindConnectThreadForIPv4, &p4);	// For binding a socket
+	}
+
+	if (t6 == NULL || t4 == NULL)
+	{
+		// No need to delay if there is only one thread
+		no_delay_flag = true;
+	}
+
+	while (true)
+	{
+		if (*cancel_flag)
+		{
+			break;
+		}
+
+		if ((t6 == NULL || p6.Finished) && (t4 == NULL || p4.Finished))
+		{
+			break;
+		}
+
+		if ((p6.Finished && p6.Ok) || (p4.Finished && p4.Ok))
+		{
+			break;
+		}
+
+		// This check must be placed last to avoid race condition with cancel flag
+		if (no_delay_flag == false && (p6.Finished || p4.Finished))
+		{
+			no_delay_flag = true;
+		}
+
+		Wait(finish_event, 25);
+	}
+
+	cancel_flag2 = true;
+	no_delay_flag = true;
+
+	WaitThread(t6, INFINITE);
+	WaitThread(t4, INFINITE);
+	ReleaseThread(t6);
+	ReleaseThread(t4);
+	ReleaseEvent(finish_event);
+	FreeHostIPAddressList(iplist_v6);
+	FreeHostIPAddressList(iplist_v4);
+
+	if (*cancel_flag)
+	{
+		// Abandon all the results because the user canceled
+		Disconnect(p6.Sock);
+		ReleaseSock(p6.Sock);
+		Disconnect(p4.Sock);
+		ReleaseSock(p4.Sock);
+
+		return NULL;
+	}
+
+	if (p6.Ok)
+	{
+		Disconnect(p4.Sock);
+		ReleaseSock(p4.Sock);
+		Copy(ret_ip, &ret_ip6, sizeof(IP));
+		return p6.Sock;
+	}
+
+	if (p4.Ok)
+	{
+		Disconnect(p6.Sock);
+		ReleaseSock(p6.Sock);
+		Copy(ret_ip, &ret_ip4, sizeof(IP));
+		return p4.Sock;
+	}
+
+	return NULL;
 }
 
 // Add a protocol details strings
@@ -14948,7 +15234,7 @@ void QuerySocketInformation(SOCK *sock)
 		struct sockaddr_in6 sockaddr6;
 		struct in6_addr *addr6;
 		int size;
-		DWORD dw;
+		UINT dw;
 		UINT opt_value = 0;
 
 		if (sock->Type == SOCK_TCP)
@@ -15038,7 +15324,7 @@ void QuerySocketInformation(SOCK *sock)
 		}
 
 		// Support of the TTL value
-		size = sizeof(DWORD);
+		size = sizeof(UINT);
 		if (opt_value == 0 ||
 		        getsockopt(sock->socket, (sock->IPv6 ? IPPROTO_IPV6 : IPPROTO_IP), opt_value, (char *)&dw, &size) != 0)
 		{
@@ -15056,7 +15342,7 @@ void QuerySocketInformation(SOCK *sock)
 // Setting the TTL value
 bool SetTtl(SOCK *sock, UINT ttl)
 {
-	DWORD dw;
+	UINT dw;
 	int size;
 	UINT opt_value = 0;
 	// Validate arguments
@@ -15076,7 +15362,7 @@ bool SetTtl(SOCK *sock, UINT ttl)
 	}
 
 	dw = ttl;
-	size = sizeof(DWORD);
+	size = sizeof(UINT);
 
 	if (sock->IPv6)
 	{
@@ -15294,18 +15580,17 @@ SOCK *NewSock()
 // Convert the IP to UINT
 UINT IPToUINT(IP *ip)
 {
-	UCHAR *b;
-	UINT i, value = 0;
 	// Validate arguments
-	if (ip == NULL)
+	if (ip == NULL || IsIP6(ip))
 	{
 		return 0;
 	}
 
-	b = (UCHAR *)&value;
-	for (i = 0; i < 4; i++)
+	UINT value;
+
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
 	{
-		b[i] = ip->addr[i];
+		((BYTE *)&value)[i] = IPV4(ip->address)[i];
 	}
 
 	return value;
@@ -15314,8 +15599,6 @@ UINT IPToUINT(IP *ip)
 // Convert UINT to IP
 void UINTToIP(IP *ip, UINT value)
 {
-	UCHAR *b;
-	UINT i;
 	// Validate arguments
 	if (ip == NULL)
 	{
@@ -15324,10 +15607,9 @@ void UINTToIP(IP *ip, UINT value)
 
 	ZeroIP4(ip);
 
-	b = (UCHAR *)&value;
-	for (i = 0; i < 4; i++)
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
 	{
-		ip->addr[i] = b[i];
+		IPV4(ip->address)[i] = ((BYTE *)&value)[i];
 	}
 }
 
@@ -15473,191 +15755,26 @@ void GetMachineNameEx(char *name, UINT size, bool no_load_hosts)
 	Unlock(machine_name_lock);
 }
 
-// Host name acquisition thread
-void GetHostNameThread(THREAD *t, void *p)
-{
-	IP *ip;
-	char hostname[256];
-	// Validate arguments
-	if (t == NULL || p == NULL)
-	{
-		return;
-	}
-
-	ip = (IP *)p;
-
-	AddWaitThread(t);
-
-	NoticeThreadInit(t);
-
-	if (GetHostNameInner(hostname, sizeof(hostname), ip))
-	{
-		AddHostCache(ip, hostname);
-	}
-
-	Free(ip);
-
-	DelWaitThread(t);
-}
-
 // Get the host name
 bool GetHostName(char *hostname, UINT size, IP *ip)
 {
-	THREAD *t;
-	IP *p_ip;
-	bool ret;
-	// Validate arguments
-	if (hostname == NULL || ip == NULL)
+	if (hostname == NULL || size == 0 || ip == NULL)
 	{
 		return false;
 	}
 
-	if (GetHostCache(hostname, size, ip))
+	if (DnsResolveReverse(hostname, size, ip, 0, NULL))
 	{
-		if (IsEmptyStr(hostname) == false)
-		{
-			return true;
-		}
-		else
-		{
-			return false;
-		}
+		return true;
 	}
 
-	p_ip = ZeroMalloc(sizeof(IP));
-	Copy(p_ip, ip, sizeof(IP));
-
-	t = NewThread(GetHostNameThread, p_ip);
-
-	WaitThreadInit(t);
-
-	WaitThread(t, TIMEOUT_HOSTNAME);
-
-	ReleaseThread(t);
-
-	ret = GetHostCache(hostname, size, ip);
-	if (ret == false)
+	if (IsIP4(ip) && GetNetBiosName(hostname, size, ip))
 	{
-		if (IsIP4(ip))
-		{
-			ret = GetNetBiosName(hostname, size, ip);
-			if (ret)
-			{
-				AddHostCache(ip, hostname);
-			}
-		}
-	}
-	else
-	{
-		if (IsEmptyStr(hostname))
-		{
-			ret = false;
-		}
-	}
-	if (ret == false)
-	{
-		AddHostCache(ip, "");
-		StrCpy(hostname, size, "");
+		DnsCacheReverseUpdate(ip, hostname);
+		return true;
 	}
 
-	return ret;
-}
-
-// Perform a DNS reverse query
-bool GetHostNameInner(char *hostname, UINT size, IP *ip)
-{
-	struct in_addr addr;
-	struct sockaddr_in sa;
-	char tmp[MAX_SIZE];
-	char ip_str[64];
-	// Validate arguments
-	if (hostname == NULL || ip == NULL)
-	{
-		return false;
-	}
-
-	if (IsIP6(ip))
-	{
-		return GetHostNameInner6(hostname, size, ip);
-	}
-
-	// Reverse resolution
-	IPToInAddr(&addr, ip);
-	Zero(&sa, sizeof(sa));
-	sa.sin_family = AF_INET;
-
-#if	defined(UNIX_BSD) || defined(UNIX_MACOS)
-	sa.sin_len = INET_ADDRSTRLEN;
-#endif	// UNIX_BSD || UNIX_MACOS
-
-	Copy(&sa.sin_addr, &addr, sizeof(struct in_addr));
-	sa.sin_port = 0;
-
-	if (getnameinfo((struct sockaddr *)&sa, sizeof(sa), tmp, sizeof(tmp), NULL, 0, 0) != 0)
-	{
-		return false;
-	}
-
-	IPToStr(ip_str, sizeof(ip_str), ip);
-
-	if (StrCmpi(tmp, ip_str) == 0)
-	{
-		return false;
-	}
-
-	if (IsEmptyStr(tmp))
-	{
-		return false;
-	}
-
-	StrCpy(hostname, size, tmp);
-
-	return true;
-}
-bool GetHostNameInner6(char *hostname, UINT size, IP *ip)
-{
-	struct in6_addr addr;
-	struct sockaddr_in6 sa;
-	char tmp[MAX_SIZE];
-	char ip_str[256];
-	// Validate arguments
-	if (hostname == NULL || ip == NULL)
-	{
-		return false;
-	}
-
-	// Reverse resolution
-	IPToInAddr6(&addr, ip);
-	Zero(&sa, sizeof(sa));
-	sa.sin6_family = AF_INET6;
-
-#if	defined(UNIX_BSD) || defined(UNIX_MACOS)
-	sa.sin6_len = INET6_ADDRSTRLEN;
-#endif	// UNIX_BSD || UNIX_MACOS
-
-	Copy(&sa.sin6_addr, &addr, sizeof(struct in6_addr));
-	sa.sin6_port = 0;
-
-	if (getnameinfo((struct sockaddr *)&sa, sizeof(sa), tmp, sizeof(tmp), NULL, 0, 0) != 0)
-	{
-		return false;
-	}
-
-	IPToStr(ip_str, sizeof(ip_str), ip);
-
-	if (StrCmpi(tmp, ip_str) == 0)
-	{
-		return false;
-	}
-
-	if (IsEmptyStr(tmp))
-	{
-		return false;
-	}
-
-	StrCpy(hostname, size, tmp);
-
-	return true;
+	return false;
 }
 
 #define	NUM_NBT_QUERYS_SEND			3
@@ -15811,11 +15928,12 @@ void SetIP(IP *ip, UCHAR a1, UCHAR a2, UCHAR a3, UCHAR a4)
 		return;
 	}
 
-	Zero(ip, sizeof(IP));
-	ip->addr[0] = a1;
-	ip->addr[1] = a2;
-	ip->addr[2] = a3;
-	ip->addr[3] = a4;
+	ZeroIP4(ip);
+
+	ip->address[12] = a1;
+	ip->address[13] = a2;
+	ip->address[14] = a3;
+	ip->address[15] = a4;
 }
 UINT SetIP32(UCHAR a1, UCHAR a2, UCHAR a3, UCHAR a4)
 {
@@ -15825,572 +15943,6 @@ UINT SetIP32(UCHAR a1, UCHAR a2, UCHAR a3, UCHAR a4)
 	SetIP(&ip, a1, a2, a3, a4);
 
 	return IPToUINT(&ip);
-}
-
-// Obtain in both v4 and v6 results with a DNS forward lookup
-bool GetIP46Ex(IP *ip4, IP *ip6, char *hostname, UINT timeout, bool *cancel)
-{
-	IP a, b;
-	bool ok_a, ok_b;
-	// Validate arguments
-	if (ip4 == NULL || ip6 == NULL || hostname == NULL)
-	{
-		return false;
-	}
-
-	ZeroIP4(ip4);
-	ZeroIP6(ip6);
-
-	ok_a = ok_b = false;
-
-	if (GetIP6Ex(&a, hostname, timeout, cancel))
-	{
-		ok_a = true;
-	}
-
-	if (GetIP4Ex(&b, hostname, timeout, cancel))
-	{
-		ok_b = true;
-	}
-
-	if (ok_a)
-	{
-		if (IsIP4(&a))
-		{
-			Copy(ip4, &a, sizeof(IP));
-		}
-	}
-	if (ok_b)
-	{
-		if (IsIP4(&b))
-		{
-			Copy(ip4, &b, sizeof(IP));
-		}
-
-		if (IsIP6(&b))
-		{
-			Copy(ip6, &b, sizeof(IP));
-		}
-	}
-	if (ok_a)
-	{
-		if (IsIP6(&a))
-		{
-			Copy(ip6, &a, sizeof(IP));
-		}
-	}
-
-	if (IsZeroIp(ip4) && IsZeroIp(ip6))
-	{
-		return false;
-	}
-
-	return true;
-}
-
-// Clean-up of the parameters for GetIP thread
-void CleanupGetIPThreadParam(GETIP_THREAD_PARAM *p)
-{
-	// Validate arguments
-	if (p == NULL)
-	{
-		return;
-	}
-
-	Free(p);
-}
-
-// Release of the parameters of the GetIP for thread
-void ReleaseGetIPThreadParam(GETIP_THREAD_PARAM *p)
-{
-	// Validate arguments
-	if (p == NULL)
-	{
-		return;
-	}
-
-	if (Release(p->Ref) == 0)
-	{
-		CleanupGetIPThreadParam(p);
-	}
-}
-
-// Thread to perform to query the DNS forward lookup (with timeout)
-void GetIP4Ex6ExThread(THREAD *t, void *param)
-{
-	GETIP_THREAD_PARAM *p;
-	// Validate arguments
-	if (t == NULL || param == NULL)
-	{
-		return;
-	}
-
-	p = (GETIP_THREAD_PARAM *)param;
-
-	AddRef(p->Ref);
-
-	NoticeThreadInit(t);
-
-	AddWaitThread(t);
-
-	// Execution of resolution
-	if (p->IPv6 == false)
-	{
-		// IPv4
-		p->Ok = GetIP4Inner(&p->Ip, p->HostName);
-	}
-	else
-	{
-		// IPv6
-		p->Ok = GetIP6Inner(&p->Ip, p->HostName);
-	}
-
-	ReleaseGetIPThreadParam(p);
-
-	DelWaitThread(t);
-
-	Dec(getip_thread_counter);
-}
-
-// Perform a forward DNS query (with timeout)
-bool GetIP4Ex6Ex(IP *ip, char *hostname_arg, UINT timeout, bool ipv6, bool *cancel)
-{
-	return GetIP4Ex6Ex2(ip, hostname_arg, timeout, ipv6, cancel, false);
-}
-bool GetIP4Ex6Ex2(IP *ip, char *hostname_arg, UINT timeout, bool ipv6, bool *cancel, bool only_direct_dns)
-{
-	GETIP_THREAD_PARAM *p;
-	THREAD *t;
-	bool ret = false;
-	UINT64 start_tick = 0;
-	UINT64 end_tick = 0;
-	UINT64 spent_time = 0;
-	UINT64 now;
-	UINT n;
-	bool use_dns_proxy = false;
-	char hostname[260];
-	UINT i;
-	bool timed_out;
-	// Validate arguments
-	if (ip == NULL || hostname_arg == NULL)
-	{
-		return false;
-	}
-	if (timeout == 0)
-	{
-		timeout = TIMEOUT_GETIP;
-	}
-
-	Zero(hostname, sizeof(hostname));
-	StrCpy(hostname, sizeof(hostname), hostname_arg);
-
-	i = SearchStrEx(hostname, "/", 0, true);
-	if (i != INFINITE)
-	{
-		hostname[i] = 0;
-	}
-
-	if (ipv6 == false)
-	{
-		IP ip2;
-
-		if (StrToIP(&ip2, hostname) && IsZeroIp(&ip2) == false)
-		{
-			if (IsIP4(&ip2))
-			{
-				// IPv4 address direct specification
-				Copy(ip, &ip2, sizeof(IP));
-				return true;
-			}
-			else
-			{
-				// IPv6 address direct specification
-				return false;
-			}
-		}
-	}
-	else
-	{
-		IP ip2;
-
-		if (StrToIP(&ip2, hostname) && IsZeroIp(&ip2) == false)
-		{
-			if (IsIP6(&ip2))
-			{
-				// IPv6 address direct specification
-				Copy(ip, &ip2, sizeof(IP));
-				return true;
-			}
-			else
-			{
-				// IPv4 address direct specification
-				return false;
-			}
-		}
-	}
-
-	if (only_direct_dns == false)
-	{
-		if (ipv6 == false)
-		{
-			if (IsUseDnsProxy())
-			{
-				use_dns_proxy = true;
-			}
-		}
-	}
-
-
-	// check the quota
-	start_tick = Tick64();
-	end_tick = start_tick + (UINT64)timeout;
-
-	n = 0;
-
-	timed_out = false;
-
-	while (true)
-	{
-		UINT64 now = Tick64();
-		UINT64 remain;
-		UINT remain32;
-
-		if (GetGetIpThreadMaxNum() > GetCurrentGetIpThreadNum())
-		{
-			// below the quota
-			break;
-		}
-
-		if (now >= end_tick)
-		{
-			// timeouted
-			timed_out = true;
-			break;
-		}
-
-		if (cancel != NULL && (*cancel))
-		{
-			// cancelled
-			timed_out = true;
-			break;
-		}
-
-		remain = end_tick - now;
-		remain32 = MIN((UINT)remain, 100);
-
-		SleepThread(remain32);
-		n++;
-	}
-
-	now = Tick64();
-	spent_time = now - start_tick;
-
-	if (n == 0)
-	{
-		spent_time = 0;
-	}
-
-	if ((UINT)spent_time >= timeout)
-	{
-		timed_out = true;
-	}
-
-	if (timed_out)
-	{
-		IP ip2;
-
-		// timed out, cancelled
-		if (QueryDnsCache(&ip2, hostname))
-		{
-			ret = true;
-
-			Copy(ip, &ip2, sizeof(IP));
-		}
-
-		Debug("GetIP4Ex6Ex2: Worker thread quota exceeded: max=%u current=%u\n",
-		      GetGetIpThreadMaxNum(), GetCurrentGetIpThreadNum());
-
-		return ret;
-	}
-
-	// Increment the counter
-	Inc(getip_thread_counter);
-
-	if (spent_time != 0)
-	{
-		Debug("GetIP4Ex6Ex2: Waited for %u msecs to create a worker thread.\n",
-		      spent_time);
-	}
-
-	timeout -= (UINT)spent_time;
-
-	p = ZeroMalloc(sizeof(GETIP_THREAD_PARAM));
-	p->Ref = NewRef();
-	StrCpy(p->HostName, sizeof(p->HostName), hostname);
-	p->IPv6 = ipv6;
-	p->Timeout = timeout;
-	p->Ok = false;
-
-	t = NewThread(GetIP4Ex6ExThread, p);
-	WaitThreadInit(t);
-
-	if (cancel == NULL)
-	{
-		WaitThread(t, timeout);
-	}
-	else
-	{
-		start_tick = Tick64();
-		end_tick = start_tick + (UINT64)timeout;
-
-		while (true)
-		{
-			UINT64 now = Tick64();
-			UINT64 remain;
-			UINT remain32;
-
-			if (*cancel)
-			{
-				break;
-			}
-
-			if (now >= end_tick)
-			{
-				break;
-			}
-
-			remain = end_tick - now;
-			remain32 = MIN((UINT)remain, 100);
-
-			if (WaitThread(t, remain32))
-			{
-				break;
-			}
-		}
-	}
-
-	ReleaseThread(t);
-
-	if (p->Ok)
-	{
-		ret = true;
-		Copy(ip, &p->Ip, sizeof(IP));
-	}
-	else
-	{
-		IP ip2;
-
-#if	0
-		if (only_direct_dns == false)
-		{
-			if (ipv6)
-			{
-				UINT flets_type = DetectFletsType();
-
-				// if I'm in the FLETs of NTT East,
-				// try to get an IP address using the DNS proxy server
-				if ((flets_type & FLETS_DETECT_TYPE_EAST_BFLETS_PRIVATE) &&
-				        GetIPViaDnsProxyForJapanFlets(ip, hostname, true, 0, cancel, NULL))
-				{
-					// B FLETs
-					ret = true;
-				}
-				else if ((flets_type & FLETS_DETECT_TYPE_EAST_NGN_PRIVATE) &&
-				         GetIPViaDnsProxyForJapanFlets(ip, hostname, true, 0, cancel, FLETS_NGN_EAST_DNS_PROXY_HOSTNAME))
-				{
-					// FLET'S Hikar-Next (NTT East)
-					ret = true;
-				}
-				else if ((flets_type & FLETS_DETECT_TYPE_WEST_NGN_PRIVATE) &&
-				         GetIPViaDnsProxyForJapanFlets(ip, hostname, true, 0, cancel, FLETS_NGN_WEST_DNS_PROXY_HOSTNAME))
-				{
-					// FLET'S Hikar-Next (NTT West)
-					ret = true;
-				}
-			}
-		}
-#endif
-
-		if (QueryDnsCache(&ip2, hostname))
-		{
-			ret = true;
-
-			Copy(ip, &ip2, sizeof(IP));
-		}
-	}
-
-
-	ReleaseGetIPThreadParam(p);
-
-	return ret;
-}
-bool GetIP4Ex(IP *ip, char *hostname, UINT timeout, bool *cancel)
-{
-	return GetIP4Ex6Ex(ip, hostname, timeout, false, cancel);
-}
-bool GetIP6Ex(IP *ip, char *hostname, UINT timeout, bool *cancel)
-{
-	return GetIP4Ex6Ex(ip, hostname, timeout, true, cancel);
-}
-bool GetIP4(IP *ip, char *hostname)
-{
-	return GetIP4Ex(ip, hostname, 0, NULL);
-}
-bool GetIP6(IP *ip, char *hostname)
-{
-	return GetIP6Ex(ip, hostname, 0, NULL);
-}
-
-// Perform a DNS forward lookup query
-bool GetIP(IP *ip, char *hostname)
-{
-	return GetIPEx(ip, hostname, false);
-}
-bool GetIPEx(IP *ip, char *hostname, bool ipv6)
-{
-	if (ipv6 == false)
-	{
-		return GetIP4(ip, hostname);
-	}
-	else
-	{
-		return GetIP6(ip, hostname);
-	}
-}
-bool GetIP6Inner(IP *ip, char *hostname)
-{
-	struct sockaddr_in6 in;
-	struct in6_addr addr;
-	struct addrinfo hint;
-	struct addrinfo *info;
-	// Validate arguments
-	if (ip == NULL || hostname == NULL)
-	{
-		return false;
-	}
-
-	if (IsEmptyStr(hostname))
-	{
-		return false;
-	}
-
-	if (StrCmpi(hostname, "localhost") == 0)
-	{
-		GetLocalHostIP6(ip);
-		return true;
-	}
-
-	if (StrToIP6(ip, hostname) == false && StrToIP(ip, hostname) == false)
-	{
-		// Forward resolution
-		Zero(&hint, sizeof(hint));
-		hint.ai_family = AF_INET6;
-		hint.ai_socktype = SOCK_STREAM;
-		hint.ai_protocol = IPPROTO_TCP;
-		info = NULL;
-
-		if (getaddrinfo(hostname, NULL, &hint, &info) != 0 ||
-		        info->ai_family != AF_INET6)
-		{
-			if (info)
-			{
-				freeaddrinfo(info);
-			}
-			return QueryDnsCacheEx(ip, hostname, true);
-		}
-		// Forward resolution success
-		Copy(&in, info->ai_addr, sizeof(struct sockaddr_in6));
-		freeaddrinfo(info);
-
-		Copy(&addr, &in.sin6_addr, sizeof(addr));
-		InAddrToIP6(ip, &addr);
-	}
-
-	// Save Cache
-	NewDnsCache(hostname, ip);
-
-	return true;
-}
-bool GetIP4Inner(IP *ip, char *hostname)
-{
-	struct sockaddr_in in;
-	struct in_addr addr;
-	struct addrinfo hint;
-	struct addrinfo *info;
-	// Validate arguments
-	if (ip == NULL || hostname == NULL)
-	{
-		return false;
-	}
-
-	if (IsEmptyStr(hostname))
-	{
-		return false;
-	}
-
-	if (StrCmpi(hostname, "localhost") == 0)
-	{
-		SetIP(ip, 127, 0, 0, 1);
-		return true;
-	}
-
-	if (StrToIP6(ip, hostname) == false && StrToIP(ip, hostname) == false)
-	{
-		// Forward resolution
-		Zero(&hint, sizeof(hint));
-		hint.ai_family = AF_INET;
-		hint.ai_socktype = SOCK_STREAM;
-		hint.ai_protocol = IPPROTO_TCP;
-		info = NULL;
-
-		if (getaddrinfo(hostname, NULL, &hint, &info) != 0 ||
-		        info->ai_family != AF_INET)
-		{
-			if (info)
-			{
-				freeaddrinfo(info);
-			}
-			return QueryDnsCache(ip, hostname);
-		}
-		// Forward resolution success
-		Copy(&in, info->ai_addr, sizeof(struct sockaddr_in));
-		freeaddrinfo(info);
-		Copy(&addr, &in.sin_addr, sizeof(addr));
-		InAddrToIP(ip, &addr);
-	}
-
-	// Save Cache
-	NewDnsCache(hostname, ip);
-
-	return true;
-}
-
-// Search in the DNS cache
-bool QueryDnsCache(IP *ip, char *hostname)
-{
-	return QueryDnsCacheEx(ip, hostname, false);
-}
-bool QueryDnsCacheEx(IP *ip, char *hostname, bool ipv6)
-{
-	DNSCACHE *c;
-	char tmp[MAX_SIZE];
-	// Validate arguments
-	if (ip == NULL || hostname == NULL)
-	{
-		return false;
-	}
-
-	GenDnsCacheKeyName(tmp, sizeof(tmp), hostname, ipv6);
-
-	c = FindDnsCache(tmp);
-	if (c == NULL)
-	{
-		return false;
-	}
-
-	Copy(ip, &c->IpAddress, sizeof(IP));
-
-	return true;
 }
 
 // Convert the IP to a string
@@ -16469,21 +16021,9 @@ void IPToStr(char *str, UINT size, IP *ip)
 	}
 	else
 	{
-		IPToStr4(str, size, ip);
+		const BYTE *ipv4 = IPV4(ip->address);
+		Format(str, size, "%hhu.%hhu.%hhu.%hhu", ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
 	}
-}
-
-// Convert the IPv4 to a string
-void IPToStr4(char *str, UINT size, IP *ip)
-{
-	// Validate arguments
-	if (str == NULL || ip == NULL)
-	{
-		return;
-	}
-
-	// Conversion
-	snprintf(str, size != 0 ? size : 64, "%u.%u.%u.%u", ip->addr[0], ip->addr[1], ip->addr[2], ip->addr[3]);
 }
 
 // Convert the string to an IP
@@ -16491,7 +16031,6 @@ bool StrToIP(IP *ip, char *str)
 {
 	TOKEN_LIST *token;
 	char *tmp;
-	UINT i;
 	// Validate arguments
 	if (ip == NULL || str == NULL)
 	{
@@ -16503,7 +16042,7 @@ bool StrToIP(IP *ip, char *str)
 		return true;
 	}
 
-	Zero(ip, sizeof(IP));
+	ZeroIP4(ip);
 
 	tmp = CopyStr(str);
 	Trim(tmp);
@@ -16515,7 +16054,7 @@ bool StrToIP(IP *ip, char *str)
 		FreeToken(token);
 		return false;
 	}
-	for (i = 0; i < 4; i++)
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
 	{
 		char *s = token->Token[i];
 		if (s[0] < '0' || s[0] > '9' ||
@@ -16525,10 +16064,10 @@ bool StrToIP(IP *ip, char *str)
 			return false;
 		}
 	}
-	Zero(ip, sizeof(IP));
-	for (i = 0; i < 4; i++)
+
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
 	{
-		ip->addr[i] = (UCHAR)ToInt(token->Token[i]);
+		IPV4(ip->address)[i] = (BYTE)ToInt(token->Token[i]);
 	}
 
 	FreeToken(token);
@@ -16568,26 +16107,23 @@ void IPToInAddr(struct in_addr *addr, IP *ip)
 {
 	UINT i;
 	// Validate arguments
-	if (addr == NULL || ip == NULL)
+	if (addr == NULL || IsIP4(ip) == false)
 	{
 		return;
 	}
 
 	Zero(addr, sizeof(struct in_addr));
 
-	if (IsIP6(ip) == false)
+	const BYTE *ipv4 = IPV4(ip->address);
+	for (i = 0; i < IPV4_SIZE; ++i)
 	{
-		for (i = 0; i < 4; i++)
-		{
-			((UCHAR *)addr)[i] = ip->addr[i];
-		}
+		((BYTE *)addr)[i] = ipv4[i];
 	}
 }
 
 // Convert the IP to the in6_addr
 void IPToInAddr6(struct in6_addr *addr, IP *ip)
 {
-	UINT i;
 	// Validate arguments
 	if (addr == NULL || ip == NULL)
 	{
@@ -16596,19 +16132,33 @@ void IPToInAddr6(struct in6_addr *addr, IP *ip)
 
 	Zero(addr, sizeof(struct in6_addr));
 
-	if (IsIP6(ip))
+	for (BYTE i = 0; i < sizeof(ip->address); ++i)
 	{
-		for (i = 0; i < 16; i++)
-		{
-			((UCHAR *)addr)[i] = ip->ipv6_addr[i];
-		}
+		((BYTE *)addr)[i] = ip->address[i];
 	}
 }
 
 // Convert the in_addr to the IP
 void InAddrToIP(IP *ip, struct in_addr *addr)
 {
-	UINT i;
+	if (ip == NULL || addr == NULL)
+	{
+		return;
+	}
+
+	ZeroIP4(ip);
+
+	BYTE *ipv4 = IPV4(ip->address);
+
+	for (BYTE i = 0; i < IPV4_SIZE; ++i)
+	{
+		ipv4[i] = ((UCHAR *)addr)[i];
+	}
+}
+
+// Convert the in6_addr to the IP
+void InAddrToIP6(IP *ip, struct in6_addr *addr)
+{
 	// Validate arguments
 	if (ip == NULL || addr == NULL)
 	{
@@ -16617,181 +16167,10 @@ void InAddrToIP(IP *ip, struct in_addr *addr)
 
 	Zero(ip, sizeof(IP));
 
-	for (i = 0; i < 4; i++)
+	for (BYTE i = 0; i < sizeof(ip->address); ++i)
 	{
-		ip->addr[i] = ((UCHAR *)addr)[i];
+		ip->address[i] = ((UCHAR *)addr)[i];
 	}
-}
-
-// Convert the in6_addr to the IP
-void InAddrToIP6(IP *ip, struct in6_addr *addr)
-{
-	UINT i;
-	// Validate arguments
-	if (ip == NULL || addr == NULL)
-	{
-		return;
-	}
-
-	ZeroIP6(ip);
-	for (i = 0; i < 16; i++)
-	{
-		ip->ipv6_addr[i] = ((UCHAR *)addr)[i];
-	}
-}
-
-// Search in the DNS cache
-DNSCACHE *FindDnsCache(char *hostname)
-{
-	return FindDnsCacheEx(hostname, false);
-}
-DNSCACHE *FindDnsCacheEx(char *hostname, bool ipv6)
-{
-	DNSCACHE *c;
-	char tmp[MAX_SIZE];
-	if (hostname == NULL)
-	{
-		return NULL;
-	}
-
-	GenDnsCacheKeyName(tmp, sizeof(tmp), hostname, ipv6);
-
-	LockDnsCache();
-	{
-		DNSCACHE t;
-		t.HostName = tmp;
-		c = Search(DnsCache, &t);
-	}
-	UnlockDnsCache();
-
-	return c;
-}
-
-// Generate the IPv4 / IPv6 key name for the DNS cache
-void GenDnsCacheKeyName(char *dst, UINT size, char *src, bool ipv6)
-{
-	// Validate arguments
-	if (dst == NULL || src == NULL)
-	{
-		return;
-	}
-
-	if (ipv6 == false)
-	{
-		StrCpy(dst, size, src);
-	}
-	else
-	{
-		Format(dst, size, "%s@ipv6", src);
-	}
-}
-
-// Registration of the new DNS cache
-void NewDnsCache(char *hostname, IP *ip)
-{
-	NewDnsCacheEx(hostname, ip, IsIP6(ip));
-}
-void NewDnsCacheEx(char *hostname, IP *ip, bool ipv6)
-{
-	DNSCACHE *c;
-	char tmp[MAX_PATH];
-	// Validate arguments
-	if (hostname == NULL || ip == NULL)
-	{
-		return;
-	}
-
-	if (IsNetworkNameCacheEnabled() == false)
-	{
-		return;
-	}
-
-	GenDnsCacheKeyName(tmp, sizeof(tmp), hostname, ipv6);
-
-	LockDnsCache();
-	{
-		DNSCACHE t;
-
-		// Search for anything matches to the hostname first
-		t.HostName = tmp;
-		c = Search(DnsCache, &t);
-
-		if (c == NULL)
-		{
-			// Newly register
-			c = ZeroMalloc(sizeof(DNSCACHE));
-			c->HostName = CopyStr(tmp);
-
-			Copy(&c->IpAddress, ip, sizeof(IP));
-
-			Add(DnsCache, c);
-		}
-		else
-		{
-			// Update
-			Copy(&c->IpAddress, ip, sizeof(IP));
-		}
-	}
-	UnlockDnsCache();
-}
-
-// Name comparison of the DNS cache entries
-int CompareDnsCache(void *p1, void *p2)
-{
-	DNSCACHE *c1, *c2;
-	if (p1 == NULL || p2 == NULL)
-	{
-		return 0;
-	}
-	c1 = *(DNSCACHE **)p1;
-	c2 = *(DNSCACHE **)p2;
-	if (c1 == NULL || c2 == NULL)
-	{
-		return 0;
-	}
-
-	return StrCmpi(c1->HostName, c2->HostName);
-}
-
-// Initialization of the DNS cache
-void InitDnsCache()
-{
-	// Creating a List
-	DnsCache = NewList(CompareDnsCache);
-}
-
-// Release of the DNS cache
-void FreeDnsCache()
-{
-	LockDnsCache();
-	{
-		DNSCACHE *c;
-		UINT i;
-		for (i = 0; i < LIST_NUM(DnsCache); i++)
-		{
-			// Release the memory for the entry
-			c = LIST_DATA(DnsCache, i);
-			Free(c->HostName);
-			Free(c);
-		}
-	}
-	UnlockDnsCache();
-
-	// Release the list
-	ReleaseList(DnsCache);
-	DnsCache = NULL;
-}
-
-// Lock the DNS cache
-void LockDnsCache()
-{
-	LockList(DnsCache);
-}
-
-// Unlock the DNS cache
-void UnlockDnsCache()
-{
-	UnlockList(DnsCache);
 }
 
 // DH temp key callback
@@ -16807,10 +16186,35 @@ DH *TmpDhCallback(SSL *ssl, int is_export, int keylength)
 	return ret;
 }
 
+// Log SSL keys
+void keylog_cb_func(const SSL* ssl, const char* line)
+{
+	Debug("SSL_KEYLOG_BEGIN\n");
+	Debug(line);
+	Debug("\nSSL_KEYLOG_END\n");
+}
+
 // Create the SSL_CTX
 struct ssl_ctx_st *NewSSLCtx(bool server_mode)
 {
 	struct ssl_ctx_st *ctx = SSL_CTX_new(SSLv23_method());
+	if(ctx == NULL)
+	{
+		return NULL;
+	}
+	// It resets some parameters.
+	if (server_mode)
+	{
+		SSL_CTX_set_ssl_version(ctx, SSLv23_server_method());
+	}
+	else
+	{
+		SSL_CTX_set_ssl_version(ctx, SSLv23_client_method());
+	}
+
+#ifdef	SSL_OP_NO_SSLv3
+	SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3);
+#endif	// SSL_OP_NO_SSLv3
 
 #ifdef	SSL_OP_NO_TICKET
 	SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
@@ -16829,6 +16233,8 @@ struct ssl_ctx_st *NewSSLCtx(bool server_mode)
 	SSL_CTX_set_ecdh_auto(ctx, 1);
 #endif	// SSL_CTX_set_ecdh_auto
 
+	SSL_CTX_set_keylog_callback(ctx, &keylog_cb_func);
+
 	return ctx;
 }
 
@@ -16844,25 +16250,32 @@ void FreeSSLCtx(struct ssl_ctx_st *ctx)
 	SSL_CTX_free(ctx);
 }
 
-// The number of get ip threads
-void SetGetIpThreadMaxNum(UINT num)
+// Get OS (maximum) Security Level
+UINT GetOSSecurityLevel()
 {
-	max_getip_thread = num;
-}
-UINT GetGetIpThreadMaxNum()
-{
-	UINT ret = max_getip_thread;
+	UINT security_level_new = 0, security_level_set_ssl_version = 0;
+	struct ssl_ctx_st *ctx = SSL_CTX_new(SSLv23_method());
 
-	if (ret == 0)
+	if (ctx == NULL)
 	{
-		ret = 0x7FFFFFFF;
+		return security_level_new;
 	}
 
-	return ret;
-}
-UINT GetCurrentGetIpThreadNum()
-{
-	return Count(getip_thread_counter);
+
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(LIBRESSL_VERSION_NUMBER)
+	security_level_new = SSL_CTX_get_security_level(ctx);
+#endif
+
+	security_level_set_ssl_version = SSL_CTX_set_ssl_version(ctx, SSLv23_server_method());
+
+	FreeSSLCtx(ctx);
+
+	if(security_level_new >= security_level_set_ssl_version)
+	{
+		return security_level_new;
+	}
+
+	return security_level_set_ssl_version;
 }
 
 // Initialize the network communication module
@@ -16879,16 +16292,11 @@ void InitNetwork()
 
 	num_tcp_connections = NewCounter();
 
-	getip_thread_counter = NewCounter();
-
 	// Initialization of client list
 	InitIpClientList();
 
 	// Thread related initialization
 	InitWaitThread();
-
-	// Initialization of the host name cache
-	InitHostCache();
 
 #ifdef	OS_WIN32
 	// Initializing the socket library
@@ -16897,18 +16305,12 @@ void InitNetwork()
 	UnixInitSocketLibrary();
 #endif	// OS_WIN32
 
-	// Initialization of the DNS cache
-	InitDnsCache();
+	DnsInit();
 
 	// Locking initialization
 	machine_name_lock = NewLock();
 	disconnect_function_lock = NewLock();
-	aho = NewLock();
 	machine_ip_process_hash_lock = NewLock();
-	socket_library_lock = NewLock();
-	//ssl_connect_lock = NewLock();  //2012.9.28 Not required for recent OpenSSL
-//	ssl_accept_lock = NewLock();
-	dns_lock = NewLock();
 	unix_dns_server_addr_lock = NewLock();
 	Zero(&unix_dns_server, sizeof(unix_dns_server));
 	local_mac_list_lock = NewLock();
@@ -16917,29 +16319,7 @@ void InitNetwork()
 	current_fqdn_lock = NewLock();
 	current_global_ip_set = false;
 
-	disable_cache = false;
-
 	Zero(rand_port_numbers, sizeof(rand_port_numbers));
-
-	SetGetIpThreadMaxNum(DEFAULT_GETIP_THREAD_MAX_NUM);
-}
-
-// Enable the network name cache
-void EnableNetworkNameCache()
-{
-	disable_cache = false;
-}
-
-// Disable the network name cache
-void DisableNetworkNameCache()
-{
-	disable_cache = true;
-}
-
-// Get whether the network name cache is enabled
-bool IsNetworkNameCacheEnabled()
-{
-	return !disable_cache;
 }
 
 // Get the cipher algorithm list
@@ -16958,12 +16338,6 @@ TOKEN_LIST *GetCipherList()
 	{
 		return ciphers;
 	}
-
-	SSL_CTX_set_ssl_version(ctx, SSLv23_server_method());
-
-#ifdef	SSL_OP_NO_SSLv3
-	SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv3);
-#endif
 
 	ssl = SSL_new(ctx);
 	if (ssl == NULL)
@@ -17094,37 +16468,44 @@ bool IsIPMyHost(IP *ip)
 bool IsIPPrivate(IP *ip)
 {
 	// Validate arguments
-	if (ip == NULL)
+	if (IsIP4(ip) == false)
 	{
 		return false;
 	}
 
-	if (ip->addr[0] == 10)
+	const BYTE *ipv4 = IPV4(ip->address);
+
+	// RFC 1918 defines 10.0.0.0/8
+	if (ipv4[0] == 10)
 	{
 		return true;
 	}
 
-	if (ip->addr[0] == 172)
+	// RFC 1918 defines 172.16.0.0/12
+	if (ipv4[0] == 172)
 	{
-		if (ip->addr[1] >= 16 && ip->addr[1] <= 31)
+		if (ipv4[1] >= 16 && ipv4[1] <= 31)
 		{
 			return true;
 		}
 	}
 
-	if (ip->addr[0] == 192 && ip->addr[1] == 168)
+	// RFC 1918 defines 192.168.0.0/16
+	if (ipv4[0] == 192 && ipv4[1] == 168)
 	{
 		return true;
 	}
 
-	if (ip->addr[0] == 169 && ip->addr[1] == 254)
+	// RFC 3927 defines 169.254.0.0/16
+	if (ipv4[0] == 169 && ipv4[1] == 254)
 	{
 		return true;
 	}
 
-	if (ip->addr[0] == 100)
+	// RFC 6598 defines 100.64.0.0/10
+	if (ipv4[0] == 100)
 	{
-		if (ip->addr[1] >= 64 && ip->addr[1] <= 127)
+		if (ipv4[1] >= 64 && ipv4[1] <= 127)
 		{
 			return true;
 		}
@@ -17132,12 +16513,7 @@ bool IsIPPrivate(IP *ip)
 
 	if (g_private_ip_list != NULL)
 	{
-		if (IsIP4(ip))
-		{
-			UINT ip4 = IPToUINT(ip);
-
-			return IsOnPrivateIPFile(ip4);
-		}
+		return IsOnPrivateIPFile(IPToUINT(ip));
 	}
 
 	return false;
@@ -17259,7 +16635,7 @@ bool IsIPAddressInSameLocalNetwork(IP *a)
 
 			if (IsIP4(p))
 			{
-				if (IsZeroIp(p) == false && p->addr[0] != 127)
+				if (IsZeroIp(p) == false && IsLocalHostIP4(a) == false)
 				{
 					if (IsInSameNetwork4Standard(p, a))
 					{
@@ -17300,7 +16676,7 @@ void GetCurrentGlobalIPGuess(IP *ip, bool ipv6)
 
 			if (IsIP4(p))
 			{
-				if (IsZeroIp(p) == false && IsIPPrivate(p) == false && p->addr[0] != 127)
+				if (IsZeroIp(p) == false && IsIPPrivate(p) == false && IsLocalHostIP4(p) == false)
 				{
 					Copy(ip, p, sizeof(IP));
 				}
@@ -17315,7 +16691,7 @@ void GetCurrentGlobalIPGuess(IP *ip, bool ipv6)
 
 				if (IsIP4(p))
 				{
-					if (IsZeroIp(p) == false && IsIPPrivate(p) && p->addr[0] != 127)
+					if (IsZeroIp(p) == false && IsIPPrivate(p) && IsLocalHostIP4(p) == false)
 					{
 						Copy(ip, p, sizeof(IP));
 					}
@@ -17397,23 +16773,12 @@ void FreeNetwork()
 
 	// Release the locks
 	DeleteLock(unix_dns_server_addr_lock);
-	DeleteLock(dns_lock);
-	DeleteLock(ssl_accept_lock);
 	DeleteLock(machine_name_lock);
 	DeleteLock(disconnect_function_lock);
-	DeleteLock(aho);
-	DeleteLock(socket_library_lock);
-	DeleteLock(ssl_connect_lock);
 	DeleteLock(machine_ip_process_hash_lock);
-	machine_name_lock = NULL;
-	ssl_accept_lock = machine_name_lock = disconnect_function_lock =
-	        aho = socket_library_lock = ssl_connect_lock = machine_ip_process_hash_lock = NULL;
+	machine_name_lock = disconnect_function_lock = machine_ip_process_hash_lock = NULL;
 
-	// Release of the DNS cache
-	FreeDnsCache();
-
-	// Release of the host name cache
-	FreeHostCache();
+	DnsFree();
 
 #ifdef	OS_WIN32
 	// Release of the socket library
@@ -17450,12 +16815,7 @@ void FreeNetwork()
 	FreeHostIPAddressList(host_ip_address_cache);
 	host_ip_address_cache = NULL;
 
-
 	FreeDynList();
-
-	DeleteCounter(getip_thread_counter);
-	getip_thread_counter = NULL;
-
 }
 
 // Stop all the sockets in the list and delete it
@@ -18109,8 +17469,12 @@ bool TubeSendEx2(TUBE *t, void *data, UINT size, void *header, bool no_flush, UI
 
 	if (no_flush == false)
 	{
-		Set(t->Event);
-		SetSockEvent(t->SockEvent);
+		Lock(t->Lock);
+		{
+			Set(t->Event);
+			SetSockEvent(t->SockEvent);
+		}
+		Unlock(t->Lock);
 	}
 
 	return true;
@@ -18142,8 +17506,12 @@ void TubeFlushEx(TUBE *t, bool force)
 		}
 	}
 
-	Set(t->Event);
-	SetSockEvent(t->SockEvent);
+	Lock(t->Lock);
+	{
+		Set(t->Event);
+		SetSockEvent(t->SockEvent);
+	}
+	Unlock(t->Lock);
 }
 
 // Receive the data from the tube (asynchronous)
@@ -18276,6 +17644,7 @@ TUBE *NewTube(UINT size_of_header)
 	t->SockEvent = NewSockEvent();
 
 	t->SizeOfHeader = size_of_header;
+	t->DataTimeout = 0;
 
 	return t;
 }
@@ -18419,14 +17788,32 @@ bool IsMyIPAddress(IP *ip)
 // Add the IP address to the list
 void AddHostIPAddressToList(LIST *o, IP *ip)
 {
-	IP *r;
+	IP *r = NULL;
 	// Validate arguments
 	if (o == NULL || ip == NULL)
 	{
 		return;
 	}
 
-	r = Search(o, ip);
+	if (o->cmp != NULL)
+	{
+		r = Search(o, ip);
+	}
+	else
+	{
+		UINT i;
+		for (i = 0; i < LIST_NUM(o); i++)
+		{
+			IP *a = LIST_DATA(o, i);
+
+			if (CmpIpAddr(ip, a) == 0)
+			{
+				r = ip;
+				break;
+			}
+		}
+	}
+
 	if (r != NULL)
 	{
 		return;
@@ -18589,7 +17976,7 @@ LIST *CloneIPAddressList(LIST *o)
 		return NULL;
 	}
 
-	ret = NewListFast(CmpIpAddressList);
+	ret = NewListFast(o->cmp);
 
 	for (i = 0; i < LIST_NUM(o); i++)
 	{
@@ -18619,7 +18006,7 @@ LIST *GetHostIPAddressListInternal()
 	GetLocalHostIP6(&local6);
 
 	ZeroIP4(&any4);
-	ZeroIP6(&any6);
+	Zero(&any6, sizeof(any6));
 
 	Zero(hostname, sizeof(hostname));
 
@@ -18996,7 +18383,7 @@ void UdpListenerThread(THREAD *thread, void *param)
 				{
 					IP *ip = LIST_DATA(iplist, i);
 
-					if (CmpIpAddr(ip, &u->ListenIP) != 0)
+					if (CmpIpAddr(ip, &u->ListenIP) != 0 && IsZeroIP(&u->ListenIP) == false)
 					{
 						continue;
 					}
